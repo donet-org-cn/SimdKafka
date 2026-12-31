@@ -2,7 +2,7 @@
 
 简体中文 · [English](KAFKA_COMPATIBILITY.en.md)
 
-核对日期为 2026-11-21。SimdKafka 单节点公布 **36 个 API key**，集群公布 **55 个**。两种模式启用 SASL_SSL 后各增加 **2 个**，启用委派令牌再增加 **4 个**，集群最多公布 **61 个**。Kafka 4.4 官方协议表列出 **79 个稳定 API key**，其中 **18 个**仍未公布，包括 Kafka Broker 和控制器内部接口。版本及语义范围见各行。 [单节点路由](src/SimdKafka/Protocol/Router.cs) · [集群路由](src/SimdKafka/Protocol/ClusterRouter.cs) · [Kafka 4.4 官方 API Keys 表](https://kafka.apache.org/44/design/protocol/#api-keys)
+SimdKafka v1.1.0 单节点公布 **37 个 API key**，集群公布 **55 个**。两种模式启用 SASL_SSL 后各增加 **2 个**，启用委派令牌再增加 **4 个**，集群最多公布 **61 个**。Kafka 4.4 官方协议表列出 **79 个稳定 API key**，其中 **18 个**仍未公布，包括 Kafka Broker 和控制器内部接口。版本及语义范围见各行。 [单节点路由](src/SimdKafka/Protocol/Router.cs) · [集群路由](src/SimdKafka/Protocol/ClusterRouter.cs) · [Kafka 4.4 官方 API Keys 表](https://kafka.apache.org/44/design/protocol/#api-keys)
 
 ## 部署、集群与高可用
 
@@ -29,7 +29,7 @@
 | 事务与 exactly-once | 事务协调、提交和回滚、跨分区事务、事务内提交消费 offset | **集群支持客户端事务**。包括提交、回滚、旧 producer 隔离、超时回滚、事务内消费 offset 和协调器接管。事务 v2 支持自动登记和逐事务提升 epoch。集群实现 KIP-939 的 v6 开启与保留事务，以及恢复身份提交或回滚。空闲 transactional ID 会过期 |
 | 消费的隔离级别 | `read_uncommitted` 和事务感知的 `read_committed` | **集群支持**。使用 LSO 限制可读范围，以标记和 aborted index 让客户端跳过回滚数据。单节点仅有非事务记录 |
 | 手动分区消费与长轮询 | 支持指定分区、起始 offset、等待时间和字节预算 | **支持**。可自行分配分区、设置读取位置，支持 `min_bytes`、字节预算及长轮询 |
-| Fetch 会话与 Topic ID | 支持全量及增量 Fetch，支持 Topic ID 和副本读取 | **部分支持**。v13 按 Topic ID 读取，集群支持从本地副本读取和 TCP 连接内的增量会话，每个会话最多 256 个分区。重新连接时客户端重建会话。单节点使用全量 Fetch |
+| Fetch 会话与 Topic ID | 支持全量及增量 Fetch，支持 Topic ID 和副本读取 | 两种模式的客户端均支持 v7–18 增量会话，v13 起按 Topic ID 读取。每条连接最多一个会话、256 个分区，超限初始请求退回全量读取。断线后重建会话。集群还支持从本地副本读取 |
 | offset 定位 | 最早、最新、按时间、leader epoch、最新归档位置和最早待上传位置 | **支持这些定位类型**。单节点分层 Topic 返回最新归档和最早待归档 offset，未启用分层时返回未找到。远端时间查找的超时以文件系统读取返回为边界 |
 | 经典动态消费组 | 支持 Join、Sync、心跳、离组、客户端分配与再平衡 | **支持**动态经典组及代际校验。消费组成员和分配存于内存，重启后重新入组 |
 | 静态成员与服务端分配 | 经典静态成员和 KIP-848 新消费组协议 | **集群支持 KIP-848 按名称及服务端正则订阅**。成员、epoch 和分配由 Raft 持久化，支持动态和静态成员、协作式撤销、`range` 和按负载分配的 `uniform`。支持空组切换协议。混合组在线迁移、机架感知分配和完全一致的 Kafka `uniform` 分配顺序待实现 |
@@ -110,7 +110,7 @@ Kafka 列使用官方文档的稳定请求版本。SimdKafka 列默认同时覆�
 | Key | API | Kafka 4.4 稳定版本 | SimdKafka 版本 | SimdKafka 范围或缺失能力 |
 | ---: | --- | --- | --- | --- |
 | 0 | `Produce` | v3–13 | v3–13 | v3–12 按名称，v13 按 Topic ID。支持 Magic 2 分区级确认和非事务幂等，集群支持事务写入 |
-| 1 | `Fetch` | v4–18 | v4–13 | 全量 Fetch、长轮询、v13 Topic ID。集群支持从本地副本读取、连接内增量会话和事务隔离 |
+| 1 | `Fetch` | v4–18 | v4–18 | 客户端全量和增量拉取、长轮询、v13+ Topic ID。集群支持副本读取和事务隔离。未实现 Kafka 副本同步 RPC 和 v16+ 可选 leader 提示 |
 | 2 | `ListOffsets` | v1–11 | 单节点 v0–11<br>集群 v1–11 | 查最早、最新、按时间、最大时间戳和本地最早位置。分层 Topic 支持最新归档及最早待归档位置 |
 | 3 | `Metadata` | v0–13 | v0–13 | Broker 与分区元数据、自动建 Topic、v12 起按 Topic ID 查询，v13 顶层错误字段 |
 | 8 | `OffsetCommit` | v2–10 | 单节点 v0–7<br>集群 v0–10 | 提交组或手动分配消费者的 offset。支持静态成员校验、集群成员 epoch 和 v10 Topic ID |
@@ -160,7 +160,7 @@ Kafka 列使用官方文档的稳定请求版本。SimdKafka 列默认同时覆�
 | 55 | `DescribeQuorum` | v0–2 | 集群 v0–2 | 从 Broker 查询 SimdKafka 控制器 Raft 的 leader、任期、提交进度和成员日志末端 |
 | 57 | `UpdateFeatures` | v0–2 | **未实现** | 更新集群功能级别 |
 | 60 | `DescribeCluster` | v0–2 | v0–2 | 查询集群 ID 和已配置 Broker。仅 Broker 端点 |
-| 61 | `DescribeProducers` | v0 | 集群 v0 | 查询本机 producer 序号、epoch、时间戳和打开事务的首 offset |
+| 61 | `DescribeProducers` | v0 | v0 | 查询 producer 序号、epoch、时间戳。单节点只显示已发布的状态，集群还返回打开事务的首 offset |
 | 64 | `UnregisterBroker` | v0 | **未实现** | 注销 Broker |
 | 65 | `DescribeTransactions` | v0 | 集群 v0 | 查询事务状态、producer 身份、超时与分区 |
 | 66 | `ListTransactions` | v0–2 | 集群 v0–2 | 按状态、producer ID、时长和事务 ID 表达式列出事务。表达式使用 .NET 正则引擎 |

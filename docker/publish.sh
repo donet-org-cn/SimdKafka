@@ -25,10 +25,10 @@ else
 
     references=()
     for arch in amd64 arm64; do
-        local_ref="simdkafka-ci:$arch"
         arch_ref="$image:$version-$arch"
         docker image load --input "$images/$arch.tar"
-        docker image tag "$local_ref" "$arch_ref"
+        test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$version_ref")" = "linux/$arch"
+        docker image tag "$version_ref" "$arch_ref"
         digest=$(docker image push "$arch_ref" | tee /dev/stderr |
             sed -nE 's/.*digest: (sha256:[0-9a-f]{64}) .*/\1/p')
         [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]

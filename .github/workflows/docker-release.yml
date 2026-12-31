@@ -8,7 +8,7 @@ on:
       release_tag:
         description: Published GitHub release tag
         type: string
-        default: v1.0.0
+        default: v1.1.0
         required: true
       publish:
         description: Push the tested image to Docker Hub
@@ -92,7 +92,10 @@ jobs:
         run: bash docker/smoke.sh "simdkafka-ci:$ARCH"
       - name: Save the tested image
         if: github.event_name == 'release' || inputs.publish
-        run: docker image save -o "$RUNNER_TEMP/$ARCH.tar" "simdkafka-ci:$ARCH"
+        run: |
+          ref="$DOCKERHUB_IMAGE:${RELEASE_TAG#v}"
+          docker image tag "simdkafka-ci:$ARCH" "$ref"
+          docker image save -o "$RUNNER_TEMP/$ARCH.tar" "$ref"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'release' || inputs.publish
         with:
@@ -102,10 +105,55 @@ jobs:
           compression-level: 0
           retention-days: 3
 
+  downloads:
+    name: Attach verified Docker archives to the release
+    if: github.event_name == 'release'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: simdkafka-docker-*
+          path: ${{ runner.temp }}/simdkafka-images
+          merge-multiple: true
+      - name: Publish offline images and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/simdkafka-images"
+          for arch in amd64 arm64; do
+            gzip -1nc "$arch.tar" > "SimdKafka-${RELEASE_TAG#v}-docker-linux-$arch.tar.gz"
+          done
+          sha256sum SimdKafka-*-docker-linux-*.tar.gz > SHA256SUMS-docker.txt
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            SimdKafka-*-docker-linux-*.tar.gz SHA256SUMS-docker.txt
+
+  registry:
+    name: Check Docker Hub publishing configuration
+    if: (github.event_name == 'release' && github.event.release.prerelease == false) || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && inputs.publish)
+    runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        env:
+          CONFIGURED: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+        run: |
+          echo "enabled=$CONFIGURED" >> "$GITHUB_OUTPUT"
+          if [[ $CONFIGURED != true ]]; then
+            echo "::warning::Docker Hub publish skipped. Download the two tested image artifacts or configure DOCKERHUB_TOKEN."
+            echo 'Docker Hub publishing is disabled. The two image archives are available after successful verification.' >> "$GITHUB_STEP_SUMMARY"
+            if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then exit 1; fi
+          fi
+
   publish:
     name: Publish multi-architecture tags
-    needs: verify
-    if: github.event_name == 'release' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && inputs.publish)
+    needs: [verify, registry]
+    if: needs.registry.outputs.enabled == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:

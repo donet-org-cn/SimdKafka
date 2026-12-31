@@ -24,3 +24,7 @@ jobs:
         run: dotnet build SimdKafka.slnx -c Release
       - name: Run broker smoke tests
         run: dotnet run --project tests/SimdKafka.Smoke -c Release --no-build
+      - name: Verify crash recovery and write failure handling
+        run: |
+          python3 bench/crash_recovery_test.py "$RUNNER_TEMP/simdkafka-recovery" \
+            src/SimdKafka/bin/Release/net10.0/SimdKafka.dll --rounds 2

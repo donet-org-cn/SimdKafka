@@ -12,7 +12,7 @@ It is intended for teams that want a .NET messaging deployment while retaining K
 
 ### Run and test with Docker
 
-Docker selects the matching image for `linux/amd64` or `linux/arm64`. Use `latest` for a quick try, or pin `dotnetorgcn/simdkafka:1.0.0` to deploy a specific version. [Docker Hub images](https://hub.docker.com/r/dotnetorgcn/simdkafka/tags)
+Docker selects the matching image for `linux/amd64` or `linux/arm64`. Use Docker Hub’s `latest` for a quick try. For **v1.1.0**, [download the offline image](https://github.com/donet-org-cn/SimdKafka/releases/tag/v1.1.0) for your architecture and [load it with Docker](DOCKER.md#english). [Docker Hub images](https://hub.docker.com/r/dotnetorgcn/simdkafka/tags)
 
 ```bash
 docker run -d --pull always --name simdkafka \
@@ -73,7 +73,7 @@ Set `bootstrap.servers=127.0.0.1:9092`, or your client's equivalent. For remote 
 | --- | --- | --- |
 | Native Kafka TCP | Client and administrative protocol | Common produce, consume, and administrative APIs with version negotiation |
 | Storage and clustering | Segmented logs and KRaft | Durable single-node logs. Clusters use their own Raft protocol for controller metadata and partition logs |
-| Produce and fetch | Idempotent produce, long polling, incremental fetch, compression | Idempotent produce, long polling, gzip, Snappy, LZ4, and Zstandard. Incremental fetch in cluster mode |
+| Produce and fetch | Idempotent produce, long polling, incremental fetch, compression | Idempotent produce, long polling, gzip, Snappy, LZ4, and Zstandard. Both modes support incremental fetch and `DescribeProducers` |
 | Timestamps and offsets | Create time, append time, and timestamp lookups | `CreateTime`, `LogAppendTime`, timestamp range validation, and `ListOffsets` v11 |
 | Acknowledgments and availability | ISR, `min.insync.replicas`, and leader election | Single-node fsync by default. Cluster `acks=1` and `acks=all` wait for durable replication to a Raft majority. Full ISR semantics are pending |
 | Replica reads and moves | Rack awareness, reassignment, and log directory moves | Eligible rack-local reads and cross-broker reassignment. Log directory moves are pending |
@@ -82,7 +82,7 @@ Set `bootstrap.servers=127.0.0.1:9092`, or your client's equivalent. For remote 
 | Security and quotas | TLS, SASL, ACLs, tokens, and quotas | TLS/mTLS, PLAIN, SCRAM, local-JWKS OAuth, ACLs, delegation tokens, and selected quotas |
 | Log lifecycle | Truncation, retention, compaction, and tiered storage | Durable `DeleteRecords` and a single-node filesystem tier. General retention, compaction, cluster tiering, and remote cleanup are pending |
 
-Single-node mode advertises 36 API keys by default. Cluster mode advertises 55, or up to 61 with SASL and delegation tokens enabled. See the [full API matrix](KAFKA_COMPATIBILITY.en.md) for exact versions and behavior. SimdKafka and Kafka brokers use different internal protocols and form separate clusters.
+Single-node mode advertises 37 API keys by default. Cluster mode advertises 55, or up to 61 with SASL and delegation tokens enabled. See the [full API matrix](KAFKA_COMPATIBILITY.en.md) for exact versions and behavior. SimdKafka and Kafka brokers use different internal protocols and form separate clusters.
 
 ## Design and verification
 
@@ -94,4 +94,6 @@ Single-node mode advertises 36 API keys by default. Cluster mode advertises 55, 
 dotnet run --project tests/SimdKafka.Smoke -c Release --no-build
 ```
 
-In separate 24-hour single-replica durable mixed workloads on the same broker host, SimdKafka and Kafka 4.4.0 processed **19,947** and **10,362 records/s**. Peak RSS was **107.3** and **1,218.3 MiB**, and average CPU use was **0.251** and **0.119 cores**. The two runs reconciled about 2.60 billion records. See the [benchmark report](bench/PERFORMANCE.md#english) for test conditions and the quick and 10-minute results.
+The [v1.1.0 release benchmarks](bench/PERFORMANCE.md#v110) cover multi-partition produce, verified reads, idle polling, recovery, and concurrent remote clients.
+
+**Historical v1.0.0 comparison.** In separate 24-hour single-replica durable mixed workloads on the same broker host, SimdKafka and Kafka 4.4.0 processed **19,947** and **10,362 records/s**. Peak RSS was **107.3** and **1,218.3 MiB**, and average CPU use was **0.251** and **0.119 cores**. The two runs reconciled about 2.60 billion records. See the [benchmark report](bench/PERFORMANCE.md#english) for test conditions and the quick and 10-minute results.

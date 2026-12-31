@@ -2,7 +2,7 @@
 
 [简体中文](KAFKA_COMPATIBILITY.md) · English
 
-SimdKafka advertises **36 API keys in single-node mode** and **55 in cluster mode**. SASL adds two keys and delegation tokens add four. A configured cluster can advertise **61 of the 79 stable API keys** in the Kafka 4.4 protocol table. The key count measures negotiated endpoints. Use the tables below to check versions and behavior. [Apache Kafka protocol](https://kafka.apache.org/44/design/protocol/#api-keys) · [Single-node router](src/SimdKafka/Protocol/Router.cs) · [Cluster router](src/SimdKafka/Protocol/ClusterRouter.cs)
+SimdKafka v1.1.0 advertises **37 API keys in single-node mode** and **55 in cluster mode**. SASL adds two keys and delegation tokens add four. A configured cluster can advertise **61 of the 79 stable API keys** in the Kafka 4.4 protocol table. The key count measures negotiated endpoints. Use the tables below to check versions and behavior. [Apache Kafka protocol](https://kafka.apache.org/44/design/protocol/#api-keys) · [Single-node router](src/SimdKafka/Protocol/Router.cs) · [Cluster router](src/SimdKafka/Protocol/ClusterRouter.cs)
 
 ## Deployment and storage
 
@@ -20,7 +20,7 @@ SimdKafka advertises **36 API keys in single-node mode** and **55 in cluster mod
 
 | Capability | Apache Kafka 4.4.0 | SimdKafka |
 | --- | --- | --- |
-| Produce and fetch | Magic 2 batches, compression, long polling, and incremental fetch | Magic 2 with gzip, Snappy, LZ4, and Zstandard. One batch per Produce partition entry. Encoded payloads are preserved. Incremental fetch in cluster mode |
+| Produce and fetch | Magic 2 batches, compression, long polling, and incremental fetch | Magic 2 with gzip, Snappy, LZ4, and Zstandard. One batch per Produce partition entry. Encoded payloads are preserved. Both modes support one incremental session per connection with up to 256 partitions. Reconnects require a new session |
 | Timestamps | `CreateTime`, `LogAppendTime`, and timestamp bounds | Both timestamp modes, configurable bounds, and `ListOffsets` through v11 |
 | Producer idempotence | Producer IDs, sequence deduplication, epoch fencing, and expiration | Recent sequence ranges are deduplicated, and producer fencing survives leader changes and restart. Automatic expiration of non-transactional producer state is pending |
 | Transactions | Transactional writes and offset commits, isolation, and coordinator recovery | Cluster commit and abort, transactional offset commits, `read_committed`, v2 transactions, and the implemented subset of KIP-939 recovery |
@@ -39,7 +39,7 @@ The Kafka column follows the Apache Kafka 4.4 protocol table. A version range wi
 | Key | API | Kafka 4.4 | SimdKafka | Scope |
 | ---: | --- | --- | --- | --- |
 | 0 | `Produce` | v3–13 | v3–13 | Magic 2, idempotence, topic IDs in v13, and cluster transactions |
-| 1 | `Fetch` | v4–18 | v4–13 | Long polling and v13 topic IDs. Cluster incremental sessions, replica reads, and transaction isolation |
+| 1 | `Fetch` | v4–18 | v4–18 | Client fetch, long polling, incremental requests, and v13+ topic IDs. Clusters add replica reads and isolation. Kafka inter-broker replication and optional v16+ leader hints are unavailable |
 | 2 | `ListOffsets` | v1–11 | Single v0–11<br>Cluster v1–11 | Earliest, latest, timestamp, maximum timestamp, and tier positions |
 | 3 | `Metadata` | v0–13 | v0–13 | Broker, topic, and partition metadata and v12 topic ID lookups |
 | 8 | `OffsetCommit` | v2–10 | Single v0–7<br>Cluster v0–10 | Consumer offset commits, static membership, and cluster v10 topic IDs |
@@ -89,7 +89,7 @@ The Kafka column follows the Apache Kafka 4.4 protocol table. A version range wi
 | 55 | `DescribeQuorum` | v0–2 | Cluster v0–2 | SimdKafka controller leadership and log progress |
 | 57 | `UpdateFeatures` | v0–2 | Not implemented | Cluster feature levels |
 | 60 | `DescribeCluster` | v0–2 | v0–2 | Cluster ID and broker endpoints |
-| 61 | `DescribeProducers` | v0 | Cluster v0 | Producer sequences, epochs, and open transaction offsets |
+| 61 | `DescribeProducers` | v0 | v0 | Published sequences, epochs, and timestamps. Clusters also expose open transaction offsets |
 | 64 | `UnregisterBroker` | v0 | Not implemented | Broker deregistration |
 | 65 | `DescribeTransactions` | v0 | Cluster v0 | Transaction state, identity, timeout, and partitions |
 | 66 | `ListTransactions` | v0–2 | Cluster v0–2 | Filtered transaction listing |
