@@ -202,8 +202,10 @@ def crash_round(args, index):
             conflicting = bytearray(original)
             conflicting[-2] ^= 1
             struct.pack_into("!I", conflicting, 17, crc32c(conflicting[21:]))
-            if produce(peer, 0, bytes(conflicting)) != (45, -1):
-                raise RuntimeError("Conflicting retry was accepted")
+            # Kafka deduplicates by producer identity and sequence range. A retry must
+            # return the previous offset without replacing bytes or appending again.
+            if produce(peer, 0, bytes(conflicting)) != (0, candidate[1]) or checked_read(args, 4) != recovered:
+                raise RuntimeError("Duplicate sequence changed the original records or offsets")
         finally:
             peer.close()
     finally:

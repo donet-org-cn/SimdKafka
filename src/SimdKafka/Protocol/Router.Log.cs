@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 
 namespace SimdKafka;
@@ -17,28 +18,46 @@ internal sealed partial class Router
             bool logAppendTime = topic is not null && settings.UsesLogAppendTime(topic.Id);
             var timestampBounds = topic is null ? null : settings.ProduceTimestampBounds(topic.Id, logAppendTime);
             cursor += consumed;
-            for (int p = 0; p < partitions; p++)
+            int limit = topic is null ? 0 : settings.TopicLimit(topic.Id, BrokerOptions.NodeId);
+            if (partitions == 1)
             {
-                var (index, start, length, total) = ReadProducePartition(body.Span[cursor..], compact);
-                start += cursor;
-                cursor += total;
-                var log = GetPartition(topic, index);
-                AppendResult result;
-                if (acks is not (-1 or 0 or 1) || timeout < 0) result = new(Error.InvalidRequest, -1);
-                else if (!allowed) result = new(Error.TopicAuthorizationFailed, -1);
-                else if (transactional is not null) result = new(Error.InvalidTxnState, -1);
-                else if (log is null) result = new(topic is null && version >= 13 ? Error.UnknownTopicId : Error.UnknownTopicOrPartition, -1);
-                else if (length <= 0) result = new(Error.CorruptMessage, -1);
-                else if (length > settings.TopicLimit(topic!.Id, BrokerOptions.NodeId))
-                    result = new(Error.MessageTooLarge, -1);
-                else if (version < 7 && length >= RecordBatch.HeaderSize && (body.Span[start + 22] & 7) == 4)
-                    result = new(Error.UnsupportedCompressionType, -1);
-                else
+                var item = BeginAppend(body, ref cursor, topic, allowed, version, acks, transactional is not null,
+                    timeout, limit, logAppendTime, timestampBounds);
+                var result = await item.Append;
+                if (result.Error == Error.None) _changes.Signal();
+                WriteProducePartition(w, version, item.Index, acks, result, item.Log?.LogStartOffset ?? -1);
+            }
+            else if (partitions > 1)
+            {
+                // Independent logs can flush concurrently. Keep response order and bound the queued slices per frame.
+                const int window = 16;
+                var pending = ArrayPool<PartitionAppend>.Shared.Rent(Math.Min(partitions, window));
+                int sent = 0, queued = 0;
+                try
                 {
-                    result = await log.AppendAsync(body.Slice(start, length), catalog.LastProducerId, logAppendTime, timestampBounds);
-                    if (result.Error == Error.None) _changes.Signal();
+                    for (int p = 0; p < partitions; p += window)
+                    {
+                        int count = Math.Min(partitions - p, window);
+                        for (; queued < count; queued++)
+                            pending[queued] = BeginAppend(body, ref cursor, topic, allowed, version, acks,
+                                transactional is not null, timeout, limit, logAppendTime, timestampBounds);
+                        while (sent < queued)
+                        {
+                            var item = pending[sent++];
+                            var result = await item.Append;
+                            if (result.Error == Error.None) _changes.Signal();
+                            WriteProducePartition(w, version, item.Index, acks, result, item.Log?.LogStartOffset ?? -1);
+                        }
+                        queued = sent = 0;
+                    }
                 }
-                WriteProducePartition(w, version, index, acks, result, log?.LogStartOffset ?? -1);
+                finally
+                {
+                    // Even a rejected acks=0 request cannot release its TCP buffer while a writer still uses it.
+                    while (sent < queued)
+                        if ((await pending[sent++].Append).Error == Error.None) _changes.Signal();
+                    ArrayPool<PartitionAppend>.Shared.Return(pending, clearArray: true);
+                }
             }
             if (compact) cursor += ReadTags(body.Span[cursor..]);
             w.EndStruct(compact);
@@ -46,6 +65,31 @@ internal sealed partial class Router
         w.I32(request.Quota?.Charge(request.BodyOffset + body.Length) ?? 0);
         w.EndStruct(compact);
         return acks != 0;
+    }
+
+    private readonly record struct PartitionAppend(int Index, PartitionLog? Log, ValueTask<AppendResult> Append);
+
+    private PartitionAppend BeginAppend(Memory<byte> body, ref int cursor, Topic? topic, bool allowed, short version,
+        short acks, bool transactional, int timeout, int limit, bool logAppendTime, TimestampBounds? timestampBounds)
+    {
+        bool compact = version >= 9;
+        var (index, start, length, total) = ReadProducePartition(body.Span[cursor..], compact);
+        start += cursor;
+        cursor += total;
+        var log = GetPartition(topic, index);
+        AppendResult result;
+        if (acks is not (-1 or 0 or 1) || timeout < 0) result = new(Error.InvalidRequest, -1);
+        else if (!allowed) result = new(Error.TopicAuthorizationFailed, -1);
+        else if (transactional) result = new(Error.InvalidTxnState, -1);
+        else if (log is null) result = new(topic is null && version >= 13 ? Error.UnknownTopicId : Error.UnknownTopicOrPartition, -1);
+        else if (length <= 0) result = new(Error.CorruptMessage, -1);
+        else if (length > limit)
+            result = new(Error.MessageTooLarge, -1);
+        else if (version < 7 && length >= RecordBatch.HeaderSize && (body.Span[start + 22] & 7) == 4)
+            result = new(Error.UnsupportedCompressionType, -1);
+        else
+            return new(index, log, log.AppendAsync(body.Slice(start, length), catalog.LastProducerId, logAppendTime, timestampBounds));
+        return new(index, log, ValueTask.FromResult(result));
     }
 
     internal static (short Acks, string? Transactional, int Timeout, int Topics, int Position)
@@ -147,45 +191,71 @@ internal sealed partial class Router
     {
         short v = request.Version;
         var head = ParseFetchHeader(body.Span, v);
-        if (head.SessionId != 0)
+        var data = body[head.BodyOffset..];
+        int sessionId = 0;
+        FetchTopic[] topics = [];
+        if (head.SessionEpoch == -1)
         {
-            bool compact = v >= 12;
-            w.I32(0);
-            w.Write(Error.FetchSessionIdNotFound);
-            w.I32(0);
-            w.ArrayLength(0, compact);
-            w.EndStruct(compact);
-            return true;
+            request.FetchSession?.Close();
         }
+        else if (request.FetchSession is { } session)
+        {
+            (topics, var forgotten, _) = FetchSession.ReadTopics(data.Span, v);
+            Error error = session.Resolve(head.SessionId, head.SessionEpoch, v >= 13, head.Valid,
+                forgotten, ref topics, out sessionId);
+            if (error != Error.None)
+            {
+                w.I32(0);
+                w.Write(error);
+                w.I32(0);
+                w.ArrayLength(0, v >= 12);
+                w.EndStruct(v >= 12);
+                return true;
+            }
+        }
+
         int start = w.Length;
         long deadline = Environment.TickCount64 + head.WaitMs;
         while (true)
         {
-            Task? changed = head.WaitMs > 0 && head.MinBytes > 0 ? _changes.Capture() : null;
-            var (bytes, error) = Fetch(body.Span[head.BodyOffset..], w, request, head.MaxBytes, head.Valid);
             long remaining = deadline - Environment.TickCount64;
-            if (error || bytes >= head.MinBytes || remaining <= 0 || changed is null)
+            bool wait = head.Valid && remaining > 0 && head.MinBytes > 0;
+            Task? changed = wait ? _changes.Capture() : null;
+            if (sessionId != 0)
             {
-                if (request.Quota is { } quota) w.PatchI32(start, quota.Charge(w.Length));
-                return true;
+                if (FetchFromSession(w, request, topics, sessionId, head.SessionEpoch > 0, head.MaxBytes,
+                    wait ? head.MinBytes : 0)) break;
             }
-            try
+            else
             {
-                await changed.WaitAsync(TimeSpan.FromMilliseconds(remaining), stop);
+                // Keep full requests allocation-free. For a large minimum, probe the index before disk I/O.
+                bool probe = wait && head.MinBytes > 1;
+                var (bytes, error) = Fetch(data.Span, w, request, head.MaxBytes, head.Valid, probe);
+                if (!wait || error || bytes >= head.MinBytes)
+                {
+                    if (probe)
+                    {
+                        w.Truncate(start);
+                        Fetch(data.Span, w, request, head.MaxBytes, head.Valid);
+                    }
+                    break;
+                }
+                w.Truncate(start);
             }
-            catch (TimeoutException)
-            {
-                // Read once more for appends at the deadline.
-            }
-            w.Truncate(start);
+            remaining = deadline - Environment.TickCount64;
+            if (remaining <= 0) continue;
+            try { await changed!.WaitAsync(TimeSpan.FromMilliseconds(remaining), stop); }
+            catch (TimeoutException) { } // Select once more at the deadline.
         }
+        if (request.Quota is { } quota) w.PatchI32(start, quota.Charge(w.Length));
+        return true;
     }
 
     internal static (int WaitMs, int MinBytes, int MaxBytes, int BodyOffset, bool Valid, int SessionId, int SessionEpoch, bool ReadCommitted) ParseFetchHeader(
         ReadOnlySpan<byte> body, short version)
     {
         var r = new WireReader(body);
-        int replica = r.I32();
+        int replica = version < 15 ? r.I32() : -1;
         int wait = r.I32();
         int min = r.I32();
         int max = r.I32();
@@ -197,7 +267,7 @@ internal sealed partial class Router
             Math.Clamp(max, 0, BrokerOptions.MaxFetchBytes), body.Length - r.Remaining, valid, session, epoch, isolation == 1);
     }
 
-    private (int Bytes, bool Error) Fetch(ReadOnlySpan<byte> body, WireWriter w, Request request, int max, bool valid)
+    private (int Bytes, bool Error) Fetch(ReadOnlySpan<byte> body, WireWriter w, Request request, int max, bool valid, bool probe = false)
     {
         short v = request.Version;
         var r = new WireReader(body);
@@ -242,45 +312,10 @@ internal sealed partial class Router
                 if (v >= 5) r.I64(); // replica log start offset
                 int partitionMax = r.I32();
                 r.EndStruct(compact);
-                var log = GetPartition(topic, index);
-                var missing = byId && topic is null ? Error.UnknownTopicId : Error.UnknownTopicOrPartition;
-                var (error, highWatermark, position, size, logStart) = !valid || partitionMax < 0 ?
-                    (Error.InvalidFetchSize, -1L, 0L, 0, -1L) : !allowed ? (Error.TopicAuthorizationFailed, -1L, 0L, 0, -1L) : log is null ?
-                    (missing, -1L, 0L, 0, -1L) : epoch > 0 ?
-                    (Error.UnknownLeaderEpoch, -1L, 0L, 0, -1L) :
-                    log.Select(offset, Math.Min(partitionMax, max - total), total == 0);
-
-                w.I32(index);
-                int dataStart = w.Length;
-                Header(error, highWatermark, size, logStart);
-                if (size != 0)
-                {
-                    try
-                    {
-                        if (log!.ReadVerified(w.Reserve(size), position, offset, highWatermark, zstdAllowed: v >= 10))
-                            total += size;
-                        else
-                        {
-                            w.Truncate(dataStart);
-                            error = Error.UnsupportedCompressionType;
-                            Header(error, highWatermark, 0, logStart);
-                        }
-                    }
-                    catch (IOException)
-                    {
-                        w.Truncate(dataStart);
-                        error = Error.KafkaStorageError;
-                        Header(error, -1, 0, -1);
-                    }
-                    catch (TopicRetiredException)
-                    {
-                        w.Truncate(dataStart);
-                        error = byId ? Error.UnknownTopicId : Error.UnknownTopicOrPartition;
-                        Header(error, -1, 0, -1);
-                    }
-                }
-                w.EndStruct(compact);
-                errors |= error != Error.None;
+                var plan = SelectFetch(topic, allowed, byId, new(index, epoch, offset, partitionMax), max, total, valid);
+                var state = probe ? plan.State : WriteFetch(w, v, plan);
+                if (state.Error == Error.None) total += plan.Size;
+                else errors = true;
             }
             r.EndStruct(compact);
             w.EndStruct(compact);
@@ -297,20 +332,133 @@ internal sealed partial class Router
             }
         }
         if (v >= 11) r.StringBytes(compact);
-        r.EndStruct(compact);
+        FetchSession.ReadRequestTags(ref r, v);
         r.End();
         w.EndStruct(compact);
         return (total, errors);
+    }
 
-        void Header(Error error, long end, int size, long start)
+    private readonly record struct LocalFetch(int Partition, PartitionLog? Log, long Offset, long Position, int Size,
+        FetchResponseState State);
+
+    private static LocalFetch SelectFetch(Topic? topic, bool allowed, bool byId, FetchPartition part,
+        int max, int total, bool valid)
+    {
+        var log = GetPartition(topic, part.Id);
+        Error error = !valid || part.Max < 0 ? Error.InvalidFetchSize : !allowed ? Error.TopicAuthorizationFailed :
+            byId && topic is null ? Error.UnknownTopicId : log is null ? Error.UnknownTopicOrPartition :
+            part.Epoch > 0 ? Error.UnknownLeaderEpoch : Error.None;
+        var (result, end, position, size, start) = error == Error.None ?
+            log!.Select(part.Offset, Math.Min(part.Max, max - total), total == 0) : (error, -1L, 0L, 0, -1L);
+        return new(part.Id, log, part.Offset, position, size, new(result, end, start, -1, end));
+    }
+
+    private static FetchResponseState WriteFetch(WireWriter w, short v, LocalFetch plan)
+    {
+        bool compact = v >= 12;
+        var state = plan.State;
+        w.I32(plan.Partition);
+        int dataStart = w.Length;
+        Header(state, plan.Size);
+        if (plan.Size != 0)
         {
-            w.Write(error);
-            w.I64(end);
-            w.I64(end); // With no transactions, LSO equals high watermark.
-            if (v >= 5) w.I64(start);
-            w.ArrayLength(-1, compact); // nullable aborted_transactions
-            if (v >= 11) w.I32(-1); // preferred read replica
+            try
+            {
+                if (!plan.Log!.ReadVerified(w.Reserve(plan.Size), plan.Position, plan.Offset, state.HighWatermark,
+                    zstdAllowed: v >= 10))
+                    state = state with { Error = Error.UnsupportedCompressionType };
+            }
+            catch (IOException) { state = new(Error.KafkaStorageError, -1, -1, -1); }
+            catch (TopicRetiredException) { state = new(v >= 13 ? Error.UnknownTopicId : Error.UnknownTopicOrPartition, -1, -1, -1); }
+            if (state.Error != Error.None)
+            {
+                w.Truncate(dataStart);
+                Header(state, 0);
+            }
+        }
+        w.EndStruct(compact);
+        return state;
+
+        void Header(FetchResponseState selection, int size)
+        {
+            w.Write(selection.Error);
+            w.I64(selection.HighWatermark);
+            w.I64(selection.LastStableOffset);
+            if (v >= 5) w.I64(selection.LogStartOffset);
+            w.ArrayLength(-1, compact);
+            if (v >= 11) w.I32(-1);
             w.ArrayLength(size, compact);
+        }
+    }
+
+    private bool FetchFromSession(WireWriter w, Request request, FetchTopic[] topics, int id, bool incremental,
+        int budget, int minimum)
+    {
+        var session = request.FetchSession!;
+        int capacity = 0;
+        foreach (var topic in topics) capacity += topic.Partitions.Length;
+        var plans = ArrayPool<LocalFetch>.Shared.Rent(capacity);
+        Span<int> counts = stackalloc int[topics.Length]; // Limited by FetchSession.MaxPartitions.
+        int selected = 0;
+        try
+        {
+            int bytes = 0, topicCount = 0;
+            bool error = false;
+            for (int i = 0; i < topics.Length; i++)
+            {
+                var requested = topics[i];
+                var topic = requested.Name is null ? catalog.Get(requested.Id) : catalog.Get(requested.Name);
+                bool allowed = (requested.Name ?? topic?.Name) is not { } name || request.AllowsTopic(name, AclOperation.Read);
+                int first = selected;
+                foreach (var part in requested.Partitions)
+                {
+                    if (incremental && allowed && part.Epoch <= 0 && part.Max >= 0 &&
+                        GetPartition(topic, part.Id) is { } log && session.CaughtUp(part, log)) continue;
+                    var plan = SelectFetch(topic, allowed, requested.Name is null, part, budget, bytes, valid: true);
+                    if (incremental && plan.Size == 0 && !session.RequiresUpdate(part, plan.State)) continue;
+                    plans[selected++] = plan;
+                    bytes += plan.Size;
+                    error |= plan.State.Error != Error.None;
+                }
+                counts[i] = selected - first;
+                if (!incremental || counts[i] > 0) topicCount++;
+            }
+            if (!error && capacity != 0 && bytes < minimum) return false;
+
+            bool compact = request.Flexible;
+            w.I32(0);
+            w.Write(Error.None);
+            w.I32(id);
+            w.ArrayLength(topicCount, compact);
+            int next = 0, lastTopic = -1, lastPartition = -1;
+            for (int i = 0; i < topics.Length; i++)
+            {
+                if (incremental && counts[i] == 0) continue;
+                var requested = topics[i];
+                if (requested.Name is null) w.Uuid(requested.Id);
+                else w.Text(requested.Name, compact);
+                w.ArrayLength(counts[i], compact);
+                for (int p = 0; p < counts[i]; p++)
+                {
+                    var plan = plans[next++];
+                    var state = WriteFetch(w, request.Version, plan);
+                    session.RecordResponse(requested, plan.Partition, state);
+                    if (plan.Size > 0 && state.Error == Error.None)
+                    {
+                        lastTopic = i;
+                        lastPartition = plan.Partition;
+                    }
+                }
+                w.EndStruct(compact);
+            }
+            w.EndStruct(compact);
+            if (lastTopic >= 0 && capacity > 1) session.RotateAfter(lastTopic, lastPartition);
+            return true;
+        }
+        finally
+        {
+            plans.AsSpan(0, selected).Clear();
+            ArrayPool<LocalFetch>.Shared.Return(plans);
         }
     }
 

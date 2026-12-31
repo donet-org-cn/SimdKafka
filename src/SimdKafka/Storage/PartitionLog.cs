@@ -42,6 +42,8 @@ internal sealed class PartitionLog : IDisposable
     private readonly List<Entry> _index = [];
     private readonly List<long> _timestamps = [];
     private readonly Dictionary<long, Producer> _producers = [];
+    // The writer's sequence cache can be ahead of fsync. Admin readers only see published entries.
+    private readonly Dictionary<long, int> _publishedProducers = [];
     internal const int MaxFlushBatches = 64;
     private const int MaxFlushBytes = 16 * 1024 * 1024;
     private readonly FlushScheduler? _scheduler;
@@ -353,6 +355,12 @@ internal sealed class PartitionLog : IDisposable
         }
     }
 
+    internal bool Unchanged(long offset, long start)
+    {
+        lock (_index)
+            return !_faulted && Volatile.Read(ref _uses) >= 0 && offset == _offset && start == _logStartOffset;
+    }
+
     internal (Error Error, long HighWatermark, long Position, int Size, long LogStartOffset) Select(
         long offset, int maxBytes, bool allowOversizeFirstBatch)
     {
@@ -367,6 +375,8 @@ internal sealed class PartitionLog : IDisposable
             if (first.Size > maxBytes)
                 return (Error.None, _offset, first.Position, allowOversizeFirstBatch ? first.Size : 0, _logStartOffset);
 
+            if (_position - first.Position <= maxBytes)
+                return (Error.None, _offset, first.Position, (int)(_position - first.Position), _logStartOffset);
             long budgetEnd = first.Position + maxBytes;
             lo++;
             int hi = _index.Count;
@@ -385,6 +395,7 @@ internal sealed class PartitionLog : IDisposable
     private int FindFirstBatch(long offset)
     {
         int lo = 0, hi = _index.Count;
+        if (hi != 0 && offset >= _index[hi - 1].Offset) return offset >= _offset ? hi : hi - 1;
         while (lo < hi)
         {
             int mid = lo + (hi - lo) / 2;
@@ -530,30 +541,30 @@ internal sealed class PartitionLog : IDisposable
     private void Recover()
     {
         long length = RandomAccess.GetLength(_file);
-        Span<byte> prefix = stackalloc byte[12];
-        byte[]? scratch = null;
+        if (length == 0) return;
+        const int prefix = 12, window = 256 * 1024;
+        byte[] scratch = ArrayPool<byte>.Shared.Rent((int)Math.Min(window, length));
+        int start = 0, available = 0;
         try
         {
-            while (length - _position >= prefix.Length)
+            while (length - _position >= prefix)
             {
-                ReadExactly(prefix, _position);
-                int size = RecordBatch.SizeFromPrefix(prefix);
-                if (size < 0 || BinaryPrimitives.ReadInt64BigEndian(prefix) != _offset)
+                if (available < prefix) Fill(prefix);
+                var header = scratch.AsSpan(start, prefix);
+                int size = RecordBatch.SizeFromPrefix(header);
+                if (size < 0 || BinaryPrimitives.ReadInt64BigEndian(header) != _offset)
                     throw new InvalidDataException($"Invalid batch prefix at position {_position}");
                 if (size > length - _position) break;
-                if (scratch is null || scratch.Length < size)
-                {
-                    if (scratch is not null) ArrayPool<byte>.Shared.Return(scratch);
-                    scratch = ArrayPool<byte>.Shared.Rent(size);
-                }
-                var bytes = scratch.AsSpan(0, size);
-                ReadExactly(bytes, _position);
-                if (BinaryPrimitives.ReadInt32BigEndian(bytes[12..]) != 0 ||
-                    RecordBatch.Parse(scratch.AsMemory(0, size), out var batch, fromStorage: true) != Error.None)
+                if (available < size) Fill(size);
+                var bytes = scratch.AsMemory(start, size);
+                if (BinaryPrimitives.ReadInt32BigEndian(bytes.Span[12..]) != 0 ||
+                    RecordBatch.Parse(bytes, out var batch, fromStorage: true) != Error.None)
                     throw new InvalidDataException($"Invalid batch at position {_position}");
                 var entry = new Entry(_offset, _position, size, batch);
                 Index(entry);
                 TrackProducer(entry);
+                start += size;
+                available -= size;
             }
             if (_position != length)
             {
@@ -561,18 +572,47 @@ internal sealed class PartitionLog : IDisposable
                 RandomAccess.FlushToDisk(_file);
             }
         }
-        finally
+        finally { ArrayPool<byte>.Shared.Return(scratch); }
+
+        // Most records parse in place. Carry only the unfinished batch across read windows.
+        void Fill(int minimum)
         {
-            if (scratch is not null) ArrayPool<byte>.Shared.Return(scratch);
+            var buffer = minimum <= scratch.Length ? scratch : ArrayPool<byte>.Shared.Rent(minimum);
+            scratch.AsSpan(start, available).CopyTo(buffer);
+            if (buffer != scratch) ArrayPool<byte>.Shared.Return(scratch);
+            scratch = buffer;
+            start = 0;
+            int total = (int)Math.Min(length - _position, scratch.Length);
+            ReadExactly(scratch.AsSpan(available, total - available), _position + available);
+            available = total;
         }
     }
 
     private void Index(Entry entry)
     {
         _index.Add(entry);
+        if (entry.Batch.ProducerId >= 0) _publishedProducers[entry.Batch.ProducerId] = _index.Count - 1;
         _timestamps.Add(entry.Batch.MaxTimestamp);
         _position += entry.Size;
         _offset = entry.EndOffset;
+    }
+
+    internal (Error Error, ProducerDescription[] Producers) DescribeProducers()
+    {
+        lock (_index)
+        {
+            if (Volatile.Read(ref _uses) < 0) return (Error.UnknownTopicOrPartition, []);
+            if (_faulted) return (Error.KafkaStorageError, []);
+            var producers = new ProducerDescription[_publishedProducers.Count];
+            int i = 0;
+            foreach (var (id, index) in _publishedProducers)
+            {
+                var batch = _index[index].Batch;
+                producers[i++] = new(id, batch.Epoch, (ProducerSequence.Next(batch) - 1) & int.MaxValue,
+                    batch.MaxTimestamp, -1, -1);
+            }
+            return (Error.None, producers);
+        }
     }
 
     private void TrackProducer(Entry entry)

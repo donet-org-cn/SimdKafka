@@ -111,7 +111,7 @@ try
             advertised.Add(api, versions.I16());
             versions.Tags();
         }
-        Check(advertised[Api.Fetch] == 13 && advertised[Api.FindCoordinator] == 6 &&
+        Check(advertised[Api.Fetch] == 18 && advertised[Api.FindCoordinator] == 6 && advertised[Api.DescribeProducers] == 0 &&
             advertised.ContainsKey(Api.DescribeTopicPartitions) &&
             !advertised.ContainsKey(Api.SaslAuthenticate), "feature and security negotiation");
         var versionError = new WireReader(await Send(peer, Api.ApiVersions, 42, static _ => { }));
@@ -175,6 +175,7 @@ try
         Check(commit.I32() == 0 && commit.Count() == 1 && commit.String() == "events" &&
               commit.Count() == 1 && commit.I32() == 0 && commit.I16() == 0, "offset commit");
 
+        await CheckProducerState(peer, producerId, 0, 1, 5678);
         await TwoMembers(catalog);
     });
 
@@ -213,6 +214,7 @@ try
             Appended(await Send(peer, Api.Produce, 8, w => ProduceRequest(w, bumped)), 2) &&
             Fetched(await Send(peer, Api.Fetch, 5, w => FetchRequest(w, 2, 0)), 2, 3, bumped),
             "producer epoch and duplicate offset survive standalone restart");
+        await CheckProducerState(peer, producerId, 1, 0, 7890);
     });
     string snapshot = Path.Combine(dir, "catalog.json");
     string saved = File.ReadAllText(snapshot);
@@ -246,6 +248,8 @@ try
     {
         Check(e.Message == "Catalog is missing but partition logs remain", "missing catalog fails closed");
     }
+    await StandaloneProtocolSmoke();
+    await RecoveryWindowSmoke();
     await TopicLifecycle();
     await TieredLogSmoke();
     await LogAppendTimeSmoke();
@@ -262,6 +266,202 @@ try
 finally
 {
     if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+}
+
+async Task StandaloneProtocolSmoke()
+{
+    var config = options with { Data = Path.Combine(dir, "standalone-protocol") };
+    using var catalog = new Catalog(config);
+    using var stop = new CancellationTokenSource();
+    var broker = new Broker(config, catalog).RunAsync(stop.Token);
+    try
+    {
+        using var peer = await Connect();
+        Check(catalog.Create("events", 20, false, out var id) == Error.None, "multi-partition fixture");
+        var records = Enumerable.Range(0, 20).Select(i => Batch(-1, -1, 600 + i, BitConverter.GetBytes(i))).ToArray();
+        records[5][^1] ^= 1;
+        var results = new WireReader(await Send(peer, Api.Produce, 8, w =>
+        {
+            w.String(null); w.I16(-1); w.I32(10000); w.I32(1); w.String("events"); w.I32(20);
+            for (int i = 19; i >= 0; i--) { w.I32(i); w.Bytes(records[i]); }
+        }));
+        Check(results.Count() == 1 && results.String() == "events" && results.Count() == 20, "multi-partition response");
+        for (int i = 19; i >= 0; i--)
+        {
+            Check(results.I32() == i && (Error)results.I16() == (i == 5 ? Error.CorruptMessage : Error.None) &&
+                results.I64() == (i == 5 ? -1 : 0), "ordered results across the append window");
+            results.I64(); results.I64(); results.Count(); results.NullableString();
+            var log = catalog.Get(id)!.Partitions[i];
+            var selection = log.Select(0, 8192, true);
+            Check(selection.HighWatermark == (i == 5 ? 0 : 1), "bad CRC cannot advance the high watermark");
+            if (i == 5) continue;
+            var copy = new byte[selection.Size];
+            Check(log.ReadVerified(copy, 0, 0, 1) && copy.AsSpan(16).SequenceEqual(records[i].AsSpan(16)),
+                "each queued partition retained its original frame slice");
+        }
+        results.I32(); results.End();
+        await CheckFetchSessions(peer, records[0]);
+        int fairId = 0;
+        for (int i = 0; i < 3; i++)
+        {
+            var slice = new WireReader(await Send(peer, Api.Fetch, 7, w =>
+            {
+                w.I32(-1); w.I32(0); w.I32(0); w.I32(1); w.I8(0); w.I32(fairId); w.I32(i);
+                w.I32(i == 0 ? 1 : 0);
+                if (i == 0)
+                {
+                    w.String("events"); w.I32(3);
+                    for (int p = 0; p < 3; p++) { w.I32(p); w.I64(0); w.I64(-1); w.I32(4096); }
+                }
+                w.I32(0);
+            }));
+            Check(slice.I32() == 0 && slice.I16() == 0, "budget-limited Fetch");
+            fairId = slice.I32();
+            Check(fairId > 0 && slice.Count() == 1 && slice.String() == "events" && slice.Count() == (i == 0 ? 3 : 1) &&
+                slice.I32() == i && slice.I16() == 0, "hot partitions take turns across incremental responses");
+            slice.I64(); slice.I64(); slice.I64(); slice.Count(true);
+            Check(slice.Bytes()[16..].SequenceEqual(records[i].AsSpan(16)), "fair read returns the right batch");
+        }
+        using var other = await Connect();
+        var full = new WireReader(await Fetch18(peer, 0, 0));
+        Check(full.I32() == 0 && full.I16() == 0, "v18 session header");
+        int session = full.I32();
+        Check(session > 0 && full.ArrayLength(true) == 1 && full.Uuid() == id &&
+            full.ArrayLength(true) == 1 && full.I32() == 0 && full.I16() == 0 && full.I64() == 2,
+            "v18 opens a session using a topic ID");
+        var foreign = new WireReader(await Fetch18(other, session, 1));
+        Check(foreign.I32() == 0 && (Error)foreign.I16() == Error.FetchSessionIdNotFound, "session is connection scoped");
+        var delta = new WireReader(await Fetch18(peer, session, 1));
+        Check(delta.I32() == 0 && delta.I16() == 0 && delta.I32() == session && delta.ArrayLength(true) == 0,
+            "unchanged empty v18 partitions are omitted");
+        delta.Tags(); delta.End();
+        var pending = Fetch18(peer, session, 2, 2000);
+        await Task.Delay(80);
+        Check(!pending.IsCompleted && Appended(await Send(other, Api.Produce, 8, w => ProduceRequest(w, records[0])), 2),
+            "incremental Fetch long-polls cached partitions");
+        var resumed = new WireReader(await pending);
+        Check(resumed.I32() == 0 && resumed.I16() == 0 && resumed.I32() == session && resumed.ArrayLength(true) == 1 &&
+            resumed.Uuid() == id && resumed.ArrayLength(true) == 1 && resumed.I32() == 0 && resumed.I16() == 0 &&
+            resumed.I64() == 3 && resumed.I64() == 3 && resumed.I64() == 0 && resumed.ArrayLength(true, true) == -1 &&
+            resumed.I32() == -1 && resumed.UVar() == records[0].Length + 1 && resumed.I64() == 2,
+            "v18 incremental wakeup carries the new offset");
+
+        Task<byte[]> Fetch18(TcpClient client, int sessionId, int epoch, int wait = 0) => Send(client, Api.Fetch, 18, w =>
+        {
+            w.I32(wait); w.I32(1); w.I32(4096); w.I8(0); w.I32(sessionId); w.I32(epoch);
+            w.ArrayLength(epoch == 0 ? 1 : 0, true);
+            if (epoch == 0)
+            {
+                w.Uuid(id); w.ArrayLength(1, true); w.I32(0); w.I32(0); w.I64(2); w.I32(-1); w.I64(-1); w.I32(4096);
+                w.UVar(1); w.UVar(1); w.UVar(8); w.I64(long.MaxValue); w.UVar(0);
+            }
+            w.UVar(1); w.Text("", true); w.UVar(0);
+        });
+    }
+    finally { await stop.CancelAsync(); await broker; }
+}
+
+static async Task CheckProducerState(TcpClient peer, long id, int epoch, int sequence, long timestamp)
+{
+    var r = new WireReader(await Send(peer, Api.DescribeProducers, 0, w =>
+    {
+        w.ArrayLength(1, true); w.Text("events", true); w.ArrayLength(2, true);
+        w.I32(0); w.I32(999); w.UVar(0); w.UVar(0);
+    }));
+    Check(r.I32() == 0 && r.ArrayLength(true) == 1 && r.Text(true) == "events" && r.ArrayLength(true) == 2 &&
+        r.I32() == 0 && r.I16() == 0 && r.NullableText(true) is null && r.ArrayLength(true) == 1 &&
+        r.I64() == id && r.I32() == epoch && r.I32() == sequence && r.I64() == timestamp && r.I32() == -1 && r.I64() == -1,
+        "standalone DescribeProducers returns committed sequence, epoch and timestamp");
+    r.Tags(); r.Tags();
+    Check(r.I32() == 999 && (Error)r.I16() == Error.UnknownTopicOrPartition && r.NullableText(true) is null &&
+        r.ArrayLength(true) == 0, "DescribeProducers handles unknown partitions independently");
+    r.Tags(); r.Tags(); r.Tags(); r.End();
+}
+
+async Task RecoveryWindowSmoke()
+{
+    string path = Path.Combine(dir, "window.log");
+    // A split prefix, a batch larger than the read window, then a truncated payload.
+    var records = new[] { Batch(1, 0, 10, new byte[256 * 1024 - 80]), Batch(1, 1, 11, new byte[310 * 1024]),
+        Batch(1, 2, 12, "after"u8) };
+    Check(256 * 1024 - records[0].Length is > 0 and < 12, "split batch prefix fixture");
+    long committed;
+    using (var log = new PartitionLog(path, null))
+    {
+        for (int i = 0; i < records.Length; i++)
+            Check((await log.AppendAsync(records[i], 1)).Offset == i, "recovery fixture append");
+        committed = log.EncodedLogBytes;
+    }
+    var torn = Batch(1, 3, 13, "torn"u8);
+    BinaryPrimitives.WriteInt64BigEndian(torn, 3);
+    await using (var file = new FileStream(path, FileMode.Append)) await file.WriteAsync(torn.AsMemory(0, torn.Length - 1));
+    using (var log = new PartitionLog(path, null))
+    {
+        var copy = new byte[committed];
+        Check(new FileInfo(path).Length == committed && log.Select(0, copy.Length, true).HighWatermark == 3 &&
+            log.ReadVerified(copy, 0, 0, 3) && copy.SequenceEqual(records.SelectMany(b => b)) &&
+            log.DescribeProducers().Producers is [{ LastSequence: 2, LastTimestamp: 12 }],
+            "windowed recovery validates records and only drops the torn tail");
+    }
+    using (var file = File.OpenWrite(path)) { file.Position = records[0].Length + 70; file.WriteByte(1); }
+    try
+    {
+        using var broken = new PartitionLog(path, null);
+        throw new InvalidOperationException("corruption inside a complete batch went undetected");
+    }
+    catch (InvalidDataException) { Check(new FileInfo(path).Length == committed, "corruption cannot truncate intact data"); }
+}
+
+static async Task CheckFetchSessions(TcpClient peer, byte[] records)
+{
+    var initial = await Fetch(0, 0, offset: 0);
+    Check(initial.Error == Error.None && initial.Session > 0 && initial.Records.Length == records.Length &&
+        initial.Records.AsSpan(16).SequenceEqual(records.AsSpan(16)), "full incremental Fetch setup carries the batch");
+    int id = initial.Session;
+    var invalid = await Fetch(id, 2);
+    Check(invalid.Error == Error.InvalidFetchSessionEpoch && invalid.Session == 0, "Fetch session rejects skipped epoch");
+    var resumed = await Fetch(id, 1);
+    Check(resumed.Error == Error.None && resumed.Session == id && resumed.Records.Length == records.Length,
+        "incremental Fetch retains unchanged request partitions");
+    var moved = await Fetch(id, 2, offset: 1);
+    Check(moved.Error == Error.None && moved.Session == id && moved.Topics == 0,
+        "incremental Fetch applies offset updates and omits unchanged empty partitions");
+    byte[] more = Batch(-1, -1, 601, "advanced-watermark"u8);
+    Check(Appended(await Send(peer, Api.Produce, 8, w => ProduceRequest(w, more)), 1),
+        "a new batch advances the session partition watermark");
+    var watermark = await Fetch(id, 3, offset: 2, expectedWatermark: 2);
+    Check(watermark.Error == Error.None && watermark.Session == id && watermark.Topics == 1 &&
+        watermark.Records.Length == 0, "incremental Fetch emits a changed watermark even without records");
+    var forgotten = await Fetch(id, 4, forget: true);
+    Check(forgotten.Error == Error.None && forgotten.Session == id && forgotten.Topics == 0,
+        "incremental Fetch removes forgotten partitions");
+    var closed = await Fetch(id, -1, offset: 0, expectedWatermark: 2);
+    Check(closed.Error == Error.None && closed.Session == 0 && closed.Records.Length == records.Length + more.Length &&
+        (await Fetch(id, 5)).Error == Error.FetchSessionIdNotFound, "closing a Fetch session permits a full fetch");
+
+    async Task<(Error Error, int Session, int Topics, byte[] Records)> Fetch(int session, int epoch, long? offset = null,
+        bool forget = false, long expectedWatermark = 1)
+    {
+        var response = new WireReader(await Send(peer, Api.Fetch, 7, w =>
+        {
+            w.I32(-1); w.I32(0); w.I32(0); w.I32(4096); w.I8(0); w.I32(session); w.I32(epoch);
+            w.I32(offset is null ? 0 : 1);
+            if (offset is long at)
+            {
+                w.String("events"); w.I32(1); w.I32(0); w.I64(at); w.I64(-1); w.I32(4096);
+            }
+            w.I32(forget ? 1 : 0);
+            if (forget) { w.String("events"); w.I32(1); w.I32(0); }
+        }));
+        Check(response.I32() == 0, "Fetch session throttle");
+        var error = (Error)response.I16();
+        int sessionId = response.I32(), topics = response.Count();
+        if (topics == 0) return (error, sessionId, topics, []);
+        Check(topics == 1 && response.String() == "events" && response.Count() == 1 && response.I32() == 0 &&
+            response.I16() == 0 && response.I64() == expectedWatermark && response.I64() == expectedWatermark && response.I64() == 0 &&
+            response.Count(nullable: true) == -1, "incremental Fetch partition response");
+        return (error, sessionId, topics, response.Bytes().ToArray());
+    }
 }
 
 static void CheckShareExpiry()
@@ -1895,58 +2095,6 @@ async Task ClusterBrokerSmoke()
         return (error, offset);
     }
 
-    static async Task CheckFetchSessions(TcpClient peer, byte[] records)
-    {
-        var initial = await Fetch(0, 0, offset: 0);
-        Check(initial.Error == Error.None && initial.Session > 0 && initial.Records.Length == records.Length &&
-            initial.Records.AsSpan(16).SequenceEqual(records.AsSpan(16)), "full incremental Fetch setup carries the batch");
-        int id = initial.Session;
-        var invalid = await Fetch(id, 2);
-        Check(invalid.Error == Error.InvalidFetchSessionEpoch && invalid.Session == 0, "Fetch session rejects skipped epoch");
-        var resumed = await Fetch(id, 1);
-        Check(resumed.Error == Error.None && resumed.Session == id && resumed.Records.Length == records.Length,
-            "incremental Fetch retains unchanged request partitions");
-        var moved = await Fetch(id, 2, offset: 1);
-        Check(moved.Error == Error.None && moved.Session == id && moved.Topics == 0,
-            "incremental Fetch applies offset updates and omits unchanged empty partitions");
-        byte[] more = Batch(-1, -1, 601, "advanced-watermark"u8);
-        Check(Appended(await Send(peer, Api.Produce, 8, w => ProduceRequest(w, more)), 1),
-            "a new batch advances the session partition watermark");
-        var watermark = await Fetch(id, 3, offset: 2, expectedWatermark: 2);
-        Check(watermark.Error == Error.None && watermark.Session == id && watermark.Topics == 1 &&
-            watermark.Records.Length == 0, "incremental Fetch emits a changed watermark even without records");
-        var forgotten = await Fetch(id, 4, forget: true);
-        Check(forgotten.Error == Error.None && forgotten.Session == id && forgotten.Topics == 0,
-            "incremental Fetch removes forgotten partitions");
-        var closed = await Fetch(id, -1, offset: 0, expectedWatermark: 2);
-        Check(closed.Error == Error.None && closed.Session == 0 && closed.Records.Length == records.Length + more.Length &&
-            (await Fetch(id, 5)).Error == Error.FetchSessionIdNotFound, "closing a Fetch session permits a full fetch");
-
-        async Task<(Error Error, int Session, int Topics, byte[] Records)> Fetch(int session, int epoch, long? offset = null,
-            bool forget = false, long expectedWatermark = 1)
-        {
-            var response = new WireReader(await Send(peer, Api.Fetch, 7, w =>
-            {
-                w.I32(-1); w.I32(0); w.I32(0); w.I32(4096); w.I8(0); w.I32(session); w.I32(epoch);
-                w.I32(offset is null ? 0 : 1);
-                if (offset is long at)
-                {
-                    w.String("events"); w.I32(1); w.I32(0); w.I64(at); w.I64(-1); w.I32(4096);
-                }
-                w.I32(forget ? 1 : 0);
-                if (forget) { w.String("events"); w.I32(1); w.I32(0); }
-            }));
-            Check(response.I32() == 0, "Fetch session throttle");
-            var error = (Error)response.I16();
-            int sessionId = response.I32(), topics = response.Count();
-            if (topics == 0) return (error, sessionId, topics, []);
-            Check(topics == 1 && response.String() == "events" && response.Count() == 1 && response.I32() == 0 &&
-                response.I16() == 0 && response.I64() == expectedWatermark && response.I64() == expectedWatermark && response.I64() == 0 &&
-                response.Count(nullable: true) == -1, "incremental Fetch partition response");
-            return (error, sessionId, topics, response.Bytes().ToArray());
-        }
-    }
-
     static async Task<(Error, int, long)> OffsetForEpoch(TcpClient peer, int current, int requested)
     {
         var response = new WireReader(await Send(peer, Api.OffsetForLeaderEpoch, 4, w =>
@@ -2753,14 +2901,18 @@ static async Task CheckFlexibleApis(TcpClient peer, Guid topicId, byte[] batch)
         "batched coordinator per-key error");
     coordinator.Tags(); coordinator.Tags(); coordinator.End();
 
-    await FetchById(topicId, Error.None);
-    await FetchById(Guid.NewGuid(), Error.UnknownTopicId);
-
-    async Task FetchById(Guid id, Error error)
+    for (short version = 13; version <= 18; version++)
     {
-        var fetch = new WireReader(await Send(peer, Api.Fetch, 13, w =>
+        await FetchById(topicId, Error.None, version);
+        await FetchById(Guid.NewGuid(), Error.UnknownTopicId, version);
+    }
+
+    async Task FetchById(Guid id, Error error, short version)
+    {
+        var fetch = new WireReader(await Send(peer, Api.Fetch, version, w =>
         {
-            w.I32(-1); w.I32(0); w.I32(1); w.I32(4096); w.I8(0); w.I32(0); w.I32(-1);
+            if (version < 15) w.I32(-1);
+            w.I32(0); w.I32(1); w.I32(4096); w.I8(0); w.I32(0); w.I32(-1);
             w.UVar(2); w.Uuid(id); w.UVar(2);
             w.I32(0); w.I32(0); w.I64(0); w.I32(-1); w.I64(-1); w.I32(4096); w.UVar(0);
             w.UVar(0); w.UVar(1); w.Text("", true); w.UVar(0);
@@ -2872,7 +3024,7 @@ static async Task<(Error Error, long Id, short Epoch)> ProducerIdV5(TcpClient pe
 
 static byte[] Batch(long producer, int sequence, long timestamp, ReadOnlySpan<byte> value, short epoch = 0)
 {
-    using var batch = new WireWriter(8192);
+    using var batch = new WireWriter(BrokerOptions.MaxBatchBytes);
     batch.I64(0); batch.I32(0); batch.I32(-1); batch.I8(2); batch.I32(0);
     batch.I16(0); batch.I32(0); batch.I64(timestamp); batch.I64(timestamp);
     batch.I64(producer); batch.I16(producer >= 0 ? epoch : (short)-1); batch.I32(sequence); batch.I32(1);

@@ -2,9 +2,6 @@ using System.Buffers;
 
 namespace SimdKafka;
 
-internal readonly record struct FetchPartition(int Id, int Epoch, long Offset, int Max);
-internal readonly record struct FetchTopic(string? Name, Guid Id, FetchPartition[] Partitions);
-
 internal sealed partial class ClusterRouter
 {
     private async ValueTask<bool> FetchAsync(ReadOnlyMemory<byte> body, WireWriter w, Request request, CancellationToken stop)
@@ -12,7 +9,7 @@ internal sealed partial class ClusterRouter
         short version = request.Version;
         var head = Router.ParseFetchHeader(body.Span, version);
         bool compact = version >= 12;
-        var (topics, forgotten, rack) = ReadFetchTopics(body.Span[head.BodyOffset..], version);
+        var (topics, forgotten, rack) = FetchSession.ReadTopics(body.Span[head.BodyOffset..], version);
         int sessionId = 0;
         if (request.FetchSession is { } session)
         {
@@ -49,51 +46,6 @@ internal sealed partial class ClusterRouter
         return true;
     }
 
-    private static (FetchTopic[] Topics, FetchTopic[] Forgotten, string Rack) ReadFetchTopics(ReadOnlySpan<byte> body, short version)
-    {
-        bool compact = version >= 12, byId = version >= 13;
-        var r = new WireReader(body);
-        int count = r.ArrayLength(compact);
-        var topics = count == 0 ? [] : new FetchTopic[count];
-        for (int t = 0; t < topics.Length; t++)
-        {
-            Guid id = byId ? r.Uuid() : Guid.Empty;
-            string? name = byId ? null : r.Text(compact);
-            var partitions = new FetchPartition[r.ArrayLength(compact)];
-            for (int p = 0; p < partitions.Length; p++)
-            {
-                int partition = r.I32();
-                int epoch = version >= 9 ? r.I32() : -1;
-                long offset = r.I64();
-                if (compact) r.I32();
-                if (version >= 5) r.I64();
-                partitions[p] = new(partition, epoch, offset, r.I32());
-                r.EndStruct(compact);
-            }
-            r.EndStruct(compact);
-            topics[t] = new FetchTopic(name, id, partitions);
-        }
-        FetchTopic[] forgotten = [];
-        if (version >= 7)
-        {
-            count = r.ArrayLength(compact);
-            if (count > 0) forgotten = new FetchTopic[count];
-            for (int i = 0; i < forgotten.Length; i++)
-            {
-                Guid id = byId ? r.Uuid() : Guid.Empty;
-                string? name = byId ? null : r.Text(compact);
-                var partitions = new FetchPartition[r.ArrayLength(compact)];
-                for (int p = 0; p < partitions.Length; p++) partitions[p] = new(r.I32(), -1, 0, 0);
-                forgotten[i] = new FetchTopic(name, id, partitions);
-                r.EndStruct(compact);
-            }
-        }
-        string rack = version >= 11 ? r.Text(compact) : "";
-        r.EndStruct(compact);
-        r.End();
-        return (topics, forgotten, rack);
-    }
-
     private bool FetchReady(FetchTopic[] topics, int budget, int minimum, bool readCommitted, Request request)
     {
         int bytes = 0;
@@ -125,8 +77,10 @@ internal sealed partial class ClusterRouter
         w.ArrayLength(topics.Length, compact);
         int bytes = 0;
         var image = cluster.Metadata.Image;
-        foreach (var requested in topics)
+        int lastTopic = -1, lastPartition = -1;
+        for (int t = 0; t < topics.Length; t++)
         {
+            var requested = topics[t];
             var (name, id, partitions) = requested;
             var topic = FetchTopicFrom(image, name, id);
             bool allowed = CanFetch(topic, name, access);
@@ -139,10 +93,16 @@ internal sealed partial class ClusterRouter
                 var state = await WriteSelectedFetchAsync(w, version, plan, stop);
                 if (state.Error == Error.None) bytes += plan.Selection.Size;
                 session?.RecordResponse(requested, req.Id, state);
+                if (state.Error == Error.None && plan.Selection.Size > 0)
+                {
+                    lastTopic = t;
+                    lastPartition = req.Id;
+                }
             }
             w.EndStruct(compact);
         }
         w.EndStruct(compact);
+        if (lastTopic >= 0) session?.RotateAfter(lastTopic, lastPartition);
     }
 
     private async ValueTask WriteIncrementalFetchAsync(WireWriter w, short version, FetchTopic[] topics, string rack,
@@ -164,7 +124,7 @@ internal sealed partial class ClusterRouter
                 foreach (var req in requested.Partitions)
                 {
                     var plan = PrepareFetch(topic, requested.Name, req, rack, budget, bytes, valid: true, readCommitted, allowed);
-                    if (plan.Selection.Size == 0 && !session.RequiresUpdate(requested, req.Id, plan.State)) continue;
+                    if (plan.Selection.Size == 0 && !session.RequiresUpdate(req, plan.State)) continue;
                     plans[selected++] = plan;
                     bytes += plan.Selection.Size;
                 }
@@ -175,7 +135,7 @@ internal sealed partial class ClusterRouter
             bool compact = version >= 12;
             FetchHeader(w, version, Error.None, sessionId);
             w.ArrayLength(topicCount, compact);
-            int index = 0;
+            int index = 0, lastTopic = -1, lastPartition = -1;
             for (int t = 0; t < topics.Length; t++)
             {
                 int count = topicCounts[t];
@@ -189,10 +149,16 @@ internal sealed partial class ClusterRouter
                     var plan = plans[index++];
                     var state = await WriteSelectedFetchAsync(w, version, plan, stop);
                     session.RecordResponse(topic, plan.Partition, state);
+                    if (state.Error == Error.None && plan.Selection.Size > 0)
+                    {
+                        lastTopic = t;
+                        lastPartition = plan.Partition;
+                    }
                 }
                 w.EndStruct(compact);
             }
             w.EndStruct(compact);
+            if (lastTopic >= 0) session.RotateAfter(lastTopic, lastPartition);
         }
         finally
         {

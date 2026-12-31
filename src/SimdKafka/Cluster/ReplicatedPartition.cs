@@ -160,10 +160,10 @@ internal sealed partial class ReplicatedPartition : IStateMachine, IAsyncDisposa
     internal long LogStartOffset => Interlocked.Read(ref _logStartOffset);
     internal long EncodedLogBytes => Interlocked.Read(ref _encodedLogBytes);
 
-    internal (long Id, short Epoch, int LastSequence, long LastTimestamp, int CoordinatorEpoch, long FirstOffset)[] DescribeProducers()
+    internal ProducerDescription[] DescribeProducers()
     {
         lock (_indexGate)
-            return _producers.Select(producer => (producer.Key, producer.Value.Epoch, (producer.Value.Next - 1) & int.MaxValue,
+            return _producers.Select(producer => new ProducerDescription(producer.Key, producer.Value.Epoch, (producer.Value.Next - 1) & int.MaxValue,
                 producer.Value.LastTimestamp, producer.Value.CoordinatorEpoch,
                 _activeProducers.TryGetValue(producer.Key, out var id) ? _openTransactions[id].FirstOffset : -1)).ToArray();
     }

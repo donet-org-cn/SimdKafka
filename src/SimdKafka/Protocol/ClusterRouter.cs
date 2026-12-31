@@ -8,7 +8,7 @@ internal sealed partial class ClusterRouter(BrokerOptions options, BrokerCluster
 {
     private static readonly (Api Key, short Min, short Max)[] Versions =
     [
-        (Api.Produce, 3, 13), (Api.Fetch, 4, 13), (Api.ListOffsets, 1, 11), (Api.Metadata, 0, 13),
+        (Api.Produce, 3, 13), (Api.Fetch, 4, 18), (Api.ListOffsets, 1, 11), (Api.Metadata, 0, 13),
         (Api.OffsetCommit, 0, 10), (Api.OffsetFetch, 0, 10), (Api.FindCoordinator, 0, 6), (Api.JoinGroup, 0, 5),
         (Api.Heartbeat, 0, 3), (Api.LeaveGroup, 0, 3), (Api.SyncGroup, 0, 3),
         (Api.DescribeGroups, 0, 6), (Api.ListGroups, 0, 5), (Api.DeleteGroups, 0, 3), (Api.OffsetDelete, 0, 0),
@@ -529,47 +529,13 @@ internal sealed partial class ClusterRouter(BrokerOptions options, BrokerCluster
     private void DescribeProducers(ref WireReader r, WireWriter w, Request request)
     {
         var image = cluster.Metadata.Image;
-        int count = r.ArrayLength(true);
-        w.I32(0);
-        w.ArrayLength(count, true);
-        for (int i = 0; i < count; i++)
-        {
-            string topicName = r.Text(true);
-            var topic = image.Topics.GetValueOrDefault(topicName);
-            bool allowed = request.AllowsTopic(topicName, AclOperation.Read);
-            int partitions = r.ArrayLength(true);
-            w.Text(topicName, true);
-            w.ArrayLength(partitions, true);
-            for (int p = 0; p < partitions; p++)
+        Router.DescribeProducers<ReplicatedTopic>(ref r, w, request, name => image.Topics.GetValueOrDefault(name),
+            (topic, partition) =>
             {
-                int partition = r.I32();
+                if (topic is null || (uint)partition >= topic.Partitions.Length) return (Error.UnknownTopicOrPartition, []);
                 var replica = GetReplica(topic, partition);
-                Error error = !allowed ? Error.TopicAuthorizationFailed :
-                    topic is null || (uint)partition >= topic.Partitions.Length ? Error.UnknownTopicOrPartition :
-                    replica is null ? MissingLocalReplica(topic, partition) : Error.None;
-                var producers = error == Error.None ? replica!.DescribeProducers() : [];
-                w.I32(partition);
-                w.Write(error);
-                w.Text(null, true);
-                w.ArrayLength(producers.Length, true);
-                foreach (var (id, epoch, sequence, stamp, coordinatorEpoch, first) in producers)
-                {
-                    w.I64(id);
-                    w.I32(epoch);
-                    w.I32(sequence);
-                    w.I64(stamp);
-                    w.I32(coordinatorEpoch);
-                    w.I64(first);
-                    w.UVar(0);
-                }
-                w.UVar(0);
-            }
-            r.Tags();
-            w.UVar(0);
-        }
-        r.Tags();
-        r.End();
-        w.UVar(0);
+                return replica is null ? (MissingLocalReplica(topic, partition), []) : (Error.None, replica.DescribeProducers());
+            });
     }
 
     private static CancellationTokenSource Deadline(int timeout, CancellationToken stop)

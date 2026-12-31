@@ -578,9 +578,10 @@ internal sealed class Catalog : IDisposable
 
     public void Dispose()
     {
-        _flushes?.Dispose();
+        // Retiring logs can still need a second flush window to finish their pending writes.
         foreach (var topic in _topics.Values) topic.Dispose();
         Task.WaitAll([.._reclaiming]);
+        _flushes?.Dispose();
         _lease.Dispose();
     }
 }

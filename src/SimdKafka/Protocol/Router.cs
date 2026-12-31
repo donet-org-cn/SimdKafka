@@ -17,7 +17,7 @@ internal sealed partial class Router(BrokerOptions options, Catalog catalog) : R
 {
     private static readonly (Api Key, short Min, short Max)[] Versions =
     [
-        (Api.Produce, 3, 13), (Api.Fetch, 4, 13), (Api.ListOffsets, 0, 11), (Api.Metadata, 0, 13),
+        (Api.Produce, 3, 13), (Api.Fetch, 4, 18), (Api.ListOffsets, 0, 11), (Api.Metadata, 0, 13),
         (Api.OffsetCommit, 0, 7), (Api.OffsetFetch, 0, 5), (Api.FindCoordinator, 0, 6),
         (Api.JoinGroup, 0, 5), (Api.Heartbeat, 0, 3), (Api.LeaveGroup, 0, 3), (Api.SyncGroup, 0, 3),
         (Api.DescribeGroups, 0, 6), (Api.ListGroups, 0, 5), (Api.ApiVersions, 0, Request.MaxApiVersions),
@@ -28,7 +28,7 @@ internal sealed partial class Router(BrokerOptions options, Catalog catalog) : R
         (Api.OffsetDelete, 0, 0), (Api.DescribeCluster, 0, 2), (Api.ListConfigResources, 1, 1), (Api.DescribeTopicPartitions, 0, 0),
         (Api.DescribeUserScramCredentials, 0, 0), (Api.AlterUserScramCredentials, 0, 0),
         (Api.DescribeClientQuotas, 0, 1), (Api.AlterClientQuotas, 0, 1), (Api.OffsetForLeaderEpoch, 2, 4),
-        (Api.DescribeLogDirs, 1, 4)
+        (Api.DescribeLogDirs, 1, 4), (Api.DescribeProducers, 0, 0)
     ];
 
     private readonly GroupCoordinator _groups = new();
@@ -72,6 +72,10 @@ internal sealed partial class Router(BrokerOptions options, Catalog catalog) : R
             case Api.CreatePartitions: CreatePartitions(ref r, w, request); break;
             case Api.DescribeCluster: DescribeCluster(ref r, w, request); break;
             case Api.DescribeLogDirs: DescribeLogDirs(ref r, w, request); break;
+            case Api.DescribeProducers:
+                DescribeProducers<Topic>(ref r, w, request, catalog.Get, static (topic, index) =>
+                    GetPartition(topic, index)?.DescribeProducers() ?? (Error.UnknownTopicOrPartition, []));
+                break;
             case Api.DescribeTopicPartitions: DescribeTopicPartitions(ref r, w, request); break;
             case Api.DescribeConfigs: DescribeConfigs(ref r, w, request); break;
             case Api.DescribeAcls or Api.CreateAcls or Api.DeleteAcls:

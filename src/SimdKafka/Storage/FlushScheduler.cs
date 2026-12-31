@@ -1,10 +1,10 @@
-using System.Threading.Channels;
-
 namespace SimdKafka;
 
 internal sealed class FlushScheduler : IDisposable
 {
-    private readonly Channel<PartitionLog> _ready = Channel.CreateUnbounded<PartitionLog>();
+    // A log can be queued only once. Wake a single dedicated flusher per ready partition.
+    private readonly Queue<PartitionLog> _ready = new();
+    private bool _stopped;
     private readonly Task[] _workers;
 
     internal FlushScheduler()
@@ -17,21 +17,40 @@ internal sealed class FlushScheduler : IDisposable
 
     internal void Schedule(PartitionLog log)
     {
-        if (!_ready.Writer.TryWrite(log)) throw new ObjectDisposedException(nameof(FlushScheduler));
+        lock (_ready)
+        {
+            ObjectDisposedException.ThrowIf(_stopped, this);
+            _ready.Enqueue(log);
+            Monitor.Pulse(_ready);
+        }
     }
 
     private void Work()
     {
-        var reader = _ready.Reader;
         var group = new List<PendingAppend>(PartitionLog.MaxFlushBatches);
-        while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
-            while (reader.TryRead(out var log))
-                log.FlushPending(group);
+        while (true)
+        {
+            PartitionLog log;
+            lock (_ready)
+            {
+                while (_ready.Count == 0)
+                {
+                    if (_stopped) return;
+                    Monitor.Wait(_ready);
+                }
+                log = _ready.Dequeue();
+            }
+            log.FlushPending(group);
+        }
     }
 
     public void Dispose()
     {
-        _ready.Writer.TryComplete();
+        lock (_ready)
+        {
+            _stopped = true;
+            Monitor.PulseAll(_ready);
+        }
         Task.WaitAll(_workers);
     }
 }
