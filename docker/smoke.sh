@@ -59,7 +59,8 @@ start_broker
 [[ $(docker exec "$broker" id -u) == 1654 ]]
 
 kafka kafka-topics.sh --create --topic "$topic" --partitions 1 --replication-factor 1 </dev/null
-printf '%s\n' "$message" | kafka kafka-console-producer.sh --topic "$topic" --command-property acks=all
+printf '%s\n' "$message" | kafka kafka-console-producer.sh --topic "$topic" \
+    --command-property acks=all --command-property enable.idempotence=true
 [[ $(read_message) == "$message" ]]
 
 docker stop -t 30 "$broker" >/dev/null
@@ -67,4 +68,8 @@ docker stop -t 30 "$broker" >/dev/null
 docker rm "$broker" >/dev/null
 start_broker
 [[ $(read_message) == "$message" ]]
+if [[ ${RELEASE_TAG:-} != v1.0.0 ]]; then
+    producers=$(kafka kafka-transactions.sh describe-producers --topic "$topic" --partition 0 </dev/null)
+    awk '$1 ~ /^[0-9]+$/ && $2 == 0 && $4 == 0 && $5 > 0 {found=1} END {exit !found}' <<< "$producers"
+fi
 printf 'Docker smoke passed for %s\n' "$image"
