@@ -1,7 +1,9 @@
 """Coordinate two Linux load generators and verify every Kafka batch by SHA-256."""
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 import hashlib
 import json
 import math
@@ -38,23 +40,35 @@ class Link:
 class ProcessMonitor:
     def __init__(self, pid):
         self.pid = pid
-        self.cpu_start, *resident = process_sample(pid, include_breakdown=True)
-        self.rss = [resident]
+        self.samples = []
+        self.take_sample()
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.sample)
         self.thread.start()
 
+    def take_sample(self):
+        self.samples.append((time.monotonic(), *process_sample(self.pid, include_breakdown=True)))
+
     def sample(self):
         while not self.stop.wait(0.05):
-            self.rss.append(process_sample(self.pid, include_breakdown=True)[1:])
+            self.take_sample()
 
     def finish(self):
         self.stop.set()
         self.thread.join()
-        cpu_end, *resident = process_sample(self.pid, include_breakdown=True)
-        self.rss.append(resident)
-        total, anonymous, mapped = zip(*self.rss)
-        return {"cpu_seconds": round(cpu_end - self.cpu_start, 3),
+        self.take_sample()
+        stamps, cpu, total, anonymous, mapped, kernel = zip(*self.samples)
+        # Sliding one-second windows. Never extrapolate a short phase to one second.
+        left = 0
+        peak = None
+        for right, now in enumerate(stamps):
+            while left < right and now - stamps[left + 1] >= 1:
+                left += 1
+            if now - stamps[left] >= 1:
+                peak = max(peak or 0, (kernel[right] - kernel[left]) / (now - stamps[left]))
+        return {"cpu_seconds": round(cpu[-1] - cpu[0], 3),
+                "kernel_seconds": round(kernel[-1] - kernel[0], 3),
+                "kernel_peak_1s_cores": round(peak, 3) if peak is not None else None,
                 "rss_mean_mib": round(sum(total) / len(total), 1),
                 "rss_peak_mib": round(max(total), 1),
                 "rss_anon_mean_mib": round(sum(anonymous) / len(anonymous), 1),
@@ -65,12 +79,11 @@ def digest(data):
     return hashlib.sha256(memoryview(data)[16:]).hexdigest()
 
 
-def put(port, host, topic, p, encoded, hashes):
+def put(port, host, topic, p, encoded, hashes, *, peer=None, starts=None):
     name = wire_string(topic)
     prefix = struct.pack("!hhii", -1, -1, 10000, 1) + name + struct.pack("!ii", 1, p)
     results, samples = [], []
-    peer = Peer(port, host)
-    try:
+    with (closing(Peer(port, host)) if peer is None else nullcontext(peer)) as peer:
         for records, checksum in zip(encoded, hashes, strict=True):
             request = frame(0, 8, prefix + struct.pack("!i", len(records)) + records)
             start = time.perf_counter_ns()
@@ -80,12 +93,13 @@ def put(port, host, topic, p, encoded, hashes):
             if error or index != p or offset < 0:
                 raise RuntimeError(f"Produce partition {p} error {error}, offset {offset}")
             results.append((p, offset, checksum))
+            if starts is not None:
+                starts.append((p, offset, start))
         return results, samples
-    finally:
-        peer.close()
 
 
-def pull(port, host, topic, p, target, mixed=False, strict_watermark=True):
+def pull(port, host, topic, p, target, mixed=False, strict_watermark=True, *, peer=None, whole_batches=False,
+         arrivals=None):
     name = wire_string(topic)
     max_bytes = 1024 * 1024
     body = (struct.pack("!iiiibi", -1, 200 if mixed else 0, 1, max_bytes, 0, 1) +
@@ -93,15 +107,15 @@ def pull(port, host, topic, p, target, mixed=False, strict_watermark=True):
     results, samples = [], []
     offset, watermark_lags = 0, 0
     deadline = time.monotonic() + 240
-    peer = Peer(port, host)
-    try:
+    with (closing(Peer(port, host)) if peer is None else nullcontext(peer)) as peer:
         while offset < target:
             if time.monotonic() > deadline:
                 raise TimeoutError(f"Fetch partition {p} at {offset} of {target}")
             request = frame(1, 5, body + struct.pack("!qqi", offset, -1, max_bytes))
             start = time.perf_counter_ns()
             response = peer.call(request)
-            samples.append(time.perf_counter_ns() - start)
+            received = time.perf_counter_ns()
+            samples.append(received - start)
             index, error, high, _, _, aborted = struct.unpack_from("!ihqqqi", response, 12 + len(name))
             if (error or index != p or not 0 <= high <= target or (strict_watermark and high < offset)
                     or (not mixed and high != target)):
@@ -128,13 +142,29 @@ def pull(port, host, topic, p, target, mixed=False, strict_watermark=True):
                         raise RuntimeError(f"Batch at {p}/{offset} ends above watermark {high}")
                     watermark_lags += 1
                 results.append((p, base, digest(response[pos:batch_end])))
+                if arrivals is not None:
+                    arrivals.append((p, base, received))
                 offset += count
                 pos = batch_end
+            if whole_batches and pos != end:
+                raise RuntimeError(f"Partial batch at {p}/{offset}")
             if offset == previous and (not mixed or size):
                 raise RuntimeError(f"No complete batch at {p}/{offset}")
         return results, samples, watermark_lags
-    finally:
-        peer.close()
+
+
+def scan_partition(port, host, topic, p, target, mixed, strict, passes):
+    first, samples, lags = None, [], 0
+    with closing(Peer(port, host)) as peer:
+        for _ in range(passes):
+            rows, times, lag = pull(port, host, topic, p, target, mixed, strict, peer=peer)
+            if first is None:
+                first = rows
+            elif first != rows:
+                raise RuntimeError(f"Fetch result changed between scans at partition {p}")
+            samples.extend(times)
+            lags += lag
+    return first, samples, lags
 
 
 def connect(args):
@@ -192,8 +222,9 @@ def work(args):
                     if mode in ("fetch", "mixed"):
                         for p in range(args.node, partitions, 2):
                             host, port = routes.get(str(p), (args.host, args.port))
-                            pulls.append(pool.submit(pull, port, host, topic, p, target,
-                                                     mode == "mixed", plan["strict_watermark"]))
+                            pulls.append(pool.submit(scan_partition, port, host, topic, p, target,
+                                                     mode == "mixed", plan["strict_watermark"],
+                                                     instruction.get("passes", 1)))
                     written = [job.result() for job in puts]
                     read = [job.result() for job in pulls]
                 link.send({"done": True})
@@ -225,12 +256,27 @@ def stats(values):
             for p in (50, 95, 99)}
 
 
-def phase(args, links, pool, topic, name, count, leaders):
+def percentiles(buckets):
+    # Counts across requests, not an average of per-topic percentiles.
+    total = sum(buckets.values())
+    report = {"requests": total, "bucket_us": 10}
+    seen = 0
+    for upper_us, count in sorted(buckets.items()):
+        seen += count
+        for quantile, key in ((500, "p50_ms"), (950, "p95_ms"), (990, "p99_ms"), (999, "p999_ms")):
+            if seen * 1000 >= quantile * total:
+                report.setdefault(key, upper_us / 1000)
+    report["max_ms"] = max(buckets) / 1000
+    return report
+
+
+def phase(args, links, pool, topic, name, count, leaders, histograms=None):
+    passes = args.fetch_passes if name == "fetch" else 1
     monitor = ProcessMonitor(args.pid)
     start = time.monotonic()
     try:
         for link in links:
-            link.send({"phase": name, "topic": topic, "batches": count, "leaders": leaders})
+            link.send({"phase": name, "topic": topic, "batches": count, "leaders": leaders, "passes": passes})
         for done in pool.map(lambda link: link.receive(), links):
             if not done.get("done"):
                 raise RuntimeError(f"load generator failed: {done}")
@@ -242,15 +288,25 @@ def phase(args, links, pool, topic, name, count, leaders):
     results = list(pool.map(lambda link: link.receive(), links))
     written = [r for node in results for r in node["written"]]
     read = [r for node in results for r in node["read"]]
-    n = 2 * args.workers * count * args.records
+    n = 2 * args.workers * count * args.records * passes
+
+    def latency(field):
+        values = [ns for node in results for ns in node[field]]
+        if values and histograms is not None:
+            histograms.setdefault(f"{name}.{field}", Counter()).update(((t + 9999) // 10000) * 10 for t in values)
+        return dict(stats(values), requests=len(values)) if values else {}
+
     measure = {
+        "passes": passes,
+        "broker_kernel_seconds": broker["kernel_seconds"],
+        "broker_kernel_peak_1s_cores": broker["kernel_peak_1s_cores"],
         "seconds": round(elapsed, 4), "records": n, "records_per_sec": round(n / elapsed),
         "mib_per_sec": round(n * args.message_bytes / elapsed / 2**20, 2),
         "broker_cpu_cores": round(broker["cpu_seconds"] / elapsed, 3),
         "broker_cpu_seconds": broker["cpu_seconds"],
         "rss_mean_mib": broker["rss_mean_mib"], "rss_peak_mib": broker["rss_peak_mib"],
-        "produce_rtt": stats([ns for node in results for ns in node["put_ns"]]),
-        "fetch_rtt": stats([ns for node in results for ns in node["pull_ns"]]),
+        "produce_rtt": latency("put_ns"),
+        "fetch_rtt": latency("pull_ns"),
         "watermark_lags": sum(node["watermark_lags"] for node in results),
     }
     if args.sample_all_brokers:
@@ -339,8 +395,10 @@ def stage_plan(args):
     yield False
     if args.duration_seconds:
         deadline = time.monotonic() + args.duration_seconds
+        iteration = 0
         while time.monotonic() < deadline:
-            yield True
+            iteration += 1
+            yield not args.separate_every or iteration % args.separate_every != 0
     else:
         if not args.mixed_only:
             yield from [False] * args.rounds
@@ -386,6 +444,7 @@ def control(args):
             run = uuid.uuid4().hex[:10]
             started = None
             measured_rounds = verified_records = 0
+            histograms = {}
             for i, mixed in enumerate(stage_plan(args)):
                 if i == 1:
                     started = time.monotonic()
@@ -393,12 +452,13 @@ def control(args):
                 topic = f"remote-{run}-{i}"
                 leaders = create_and_route(args, topic.encode())
                 count = args.batches if i else min(32, args.batches)
+                measured = histograms if i and args.duration_seconds else None
                 if mixed:
-                    combined, written, read = phase(args, links, pool, topic, "mixed", count, leaders)
+                    combined, written, read = phase(args, links, pool, topic, "mixed", count, leaders, measured)
                     metrics = {"mixed": combined}
                 else:
-                    produce, written, _ = phase(args, links, pool, topic, "produce", count, leaders)
-                    fetch, _, read = phase(args, links, pool, topic, "fetch", count, leaders)
+                    produce, written, _ = phase(args, links, pool, topic, "produce", count, leaders, measured)
+                    fetch, _, read = phase(args, links, pool, topic, "fetch", count, leaders, measured)
                     metrics = {"produce": produce, "fetch": fetch}
                 verify(args, count, written, read)
                 if i:
@@ -414,7 +474,8 @@ def control(args):
             if args.duration_seconds:
                 print(json.dumps({"broker": args.broker, "endurance": {"run": run, "seconds_requested": args.duration_seconds,
                                   "seconds_observed": round(time.monotonic() - started, 3), "rounds": measured_rounds,
-                                  "verified_records": verified_records}}), flush=True)
+                                  "verified_records": verified_records,
+                                  "latencies": {k: percentiles(v) for k, v in histograms.items()}}}), flush=True)
             for link in links:
                 link.send({"phase": "stop"})
         finally:
@@ -444,6 +505,9 @@ def main():
     cli.add_argument("--mixed-only", action="store_true")
     cli.add_argument("--duration-seconds", type=int, default=0,
                      help="Sustain verified mixed batches for this duration and delete each verified test topic")
+    cli.add_argument("--separate-every", type=int, default=0,
+                     help="During endurance, run pure Produce followed by Fetch every N rounds (0 = mixed only)")
+    cli.add_argument("--fetch-passes", type=int, default=1, help="Verified scans per separate Fetch round")
     cli.add_argument("--storage-root", default=".", help="Path on the local broker data volume")
     cli.add_argument("--reserve-disk-mib", type=int, default=1024, help="Minimum free space on each node for endurance runs")
     cli.add_argument("--connect-timeout-seconds", type=int, default=60, help="Worker connection deadline")
@@ -453,7 +517,8 @@ def main():
                 2 * args.workers % args.partitions or args.message_bytes < 12 or
                 args.message_bytes * args.records > 900_000 or
                 min(args.rounds, args.batches, args.records, args.replication_factor) < 1 or
-                args.duration_seconds < 0 or args.reserve_disk_mib < 0):
+                args.duration_seconds < 0 or args.reserve_disk_mib < 0 or args.separate_every < 0 or
+                not 1 <= args.fetch_passes <= 128 or args.separate_every and not args.duration_seconds):
             cli.error("invalid control settings")
         control(args)
     else:

@@ -107,6 +107,7 @@ internal sealed class Broker(BrokerOptions options, RequestRouter router)
         {
             byte[] input = ArrayPool<byte>.Shared.Rent(4096);
             int reserved = 0;
+            int buffered = 0, head = 0;
             FetchSession? session = null;
             RequestQuota? quotaSession = null;
             var authentication = options.SaslEnabled ? new SaslConnection(_credentials, _scram, _oauth, _tokens) : null;
@@ -132,8 +133,26 @@ internal sealed class Broker(BrokerOptions options, RequestRouter router)
                 while (!stop.IsCancellationRequested)
                 {
                     io.CancelAfter(TimeSpan.FromMinutes(2));
-                    if (!await ReceiveExactlyAsync(socket, tls, input.AsMemory(0, 4), io.Token)) return;
-                    int length = BinaryPrimitives.ReadInt32BigEndian(input);
+                    // Most Fetch requests fit in the first receive. Limit read-ahead so the
+                    // frame budget still applies before allocating or reading a large payload.
+                    if (buffered == 0)
+                    {
+                        head = 0;
+                        if (tls is null)
+                        {
+                            buffered = await socket.ReceiveAsync(input.AsMemory(0, 256), SocketFlags.None, io.Token);
+                            if (buffered == 0) return;
+                        }
+                    }
+                    if (buffered < 4)
+                    {
+                        if (!await ReceiveExactlyAsync(socket, tls, input.AsMemory(head + buffered, 4 - buffered), io.Token))
+                            return;
+                        buffered = 4;
+                    }
+                    int length = BinaryPrimitives.ReadInt32BigEndian(input.AsSpan(head, 4));
+                    head += 4;
+                    buffered -= 4;
                     bool rawSasl = authentication is { Authenticated: false, UsesRawTokens: true };
                     int limit = authentication is { Authenticated: false } ? 16 * 1024 : BrokerOptions.MaxFrameBytes;
                     if (length < (rawSasl ? 1 : 8) || length > limit) return;
@@ -143,15 +162,31 @@ internal sealed class Broker(BrokerOptions options, RequestRouter router)
                         await _largeFrames.AcquireAsync(bytes, io.Token);
                         reserved = bytes;
                     }
-                    if (length > input.Length)
+                    if (length > input.Length - head)
                     {
-                        var bigger = ArrayPool<byte>.Shared.Rent(length);
-                        ArrayPool<byte>.Shared.Return(input);
-                        input = bigger;
+                        // All buffered bytes are part of this frame. Relocate at most 252 bytes.
+                        var target = length > input.Length ? ArrayPool<byte>.Shared.Rent(length) : input;
+                        input.AsSpan(head, buffered).CopyTo(target);
+                        if (target != input)
+                        {
+                            CryptographicOperations.ZeroMemory(input.AsSpan(head, buffered));
+                            ArrayPool<byte>.Shared.Return(input);
+                            input = target;
+                        }
+                        head = 0;
                     }
-                    if (!await ReceiveExactlyAsync(socket, tls, input.AsMemory(0, length), io.Token)) return;
+                    var frame = input.AsMemory(head, length);
+                    if (buffered < length)
+                    {
+                        if (!await ReceiveExactlyAsync(socket, tls, frame[buffered..], io.Token)) return;
+                        buffered = 0;
+                    }
+                    else
+                    {
+                        head += length;
+                        buffered -= length;
+                    }
                     io.CancelAfter(Timeout.InfiniteTimeSpan);
-                    var frame = input.AsMemory(0, length);
                     if (rawSasl)
                     {
                         output.Reset();

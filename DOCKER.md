@@ -87,6 +87,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 | `KAFKA_LISTENER_SECURITY_PROTOCOL_MAP` | 可映射自定义监听器名，例如 `CLIENT:SSL`。协议支持 `PLAINTEXT`、`SSL` 和 `SASL_SSL`，必须与启用的认证选项匹配 |
 | `KAFKA_LOG_DIRS` / `KAFKA_LOG_DIR` | 一个数据目录，默认 `/var/lib/kafka/data` |
 | `KAFKA_NUM_PARTITIONS` | 默认分区数，默认为 1 |
+| `SIMDKAFKA_LOG_CACHE_BYTES` | Linux 单机落盘日志的缓存提示窗口。大量回放历史数据时可调大，`0` 关闭。详见[配置说明](CONFIGURATION.md) |
 | `KAFKA_AUTO_CREATE_TOPICS_ENABLE` | `true` 或 `false`，裸镜像默认为 `true` |
 | `KAFKA_NODE_ID` | 单节点 ID 固定为 1。集群中对应 `--node-id` |
 | `KAFKA_DEFAULT_REPLICATION_FACTOR` | 单节点固定为 1。集群由建 Topic 时的 `--replication-factor` 和已有集群配置决定 |

@@ -29,8 +29,13 @@ def load_metrics(rows, phase):
     records = sum(s["records"] for s in samples)
     produce = [s["produce_rtt"]["p99_ms"] for s in samples if s["produce_rtt"]]
     fetch = [s["fetch_rtt"]["p99_ms"] for s in samples if s["fetch_rtt"]]
-    return records / seconds, sum(s["broker_cpu_seconds"] for s in samples) / seconds, \
-        max(s["rss_peak_mib"] for s in samples), median(produce) if produce else None, median(fetch) if fetch else None
+    cpu = sum(s["broker_cpu_seconds"] for s in samples)
+    kernel = sum(s["broker_kernel_seconds"] for s in samples) if all("broker_kernel_seconds" in s for s in samples) else None
+    peak = max((s["broker_kernel_peak_1s_cores"] for s in samples
+                if s.get("broker_kernel_peak_1s_cores") is not None), default=None)
+    return (records / seconds, cpu / seconds, max(s["rss_peak_mib"] for s in samples),
+            median(produce) if produce else None, median(fetch) if fetch else None,
+            cpu * 2**20 / records, kernel * 2**20 / records if kernel is not None else None, peak)
 
 
 def stage_status(rows, finished, failure, started):
@@ -49,21 +54,36 @@ def render(root):
            "SimdKafka 合并刷盘后确认，Kafka 使用 1 GiB JVM 堆和 log.flush.interval.messages=1。", "",
            "只统计已完成 SHA-256 与 offset 校验的轮次。吞吐与 CPU 按有效负载时间加权。"
            "混合阶段每条记录写入一次并读回一次，吞吐列按一条记录计。延迟列为各轮 P99 的中位数，内存列为 Broker RSS 峰值。"
-           "定时阶段观察时长包含每轮的 Topic 创建和清理。", "",
-           "| 阶段 | 负载 | Broker | 条/秒 | 平均 CPU 核 | 峰值 RSS MiB | 生产 P99 ms | 拉取 P99 ms |",
-           "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+           "定时阶段观察时长包含每轮的 Topic 创建和清理。重复拉取每次都核对数据，吞吐计入每次扫描，写入校验数只计一次。"
+           "内核态峰值取各负载内约一秒滑动窗口的最大值，不足一秒不外推。", "",
+           "| 阶段 | 负载 | Broker | 条/秒 | 平均 CPU 核 | 峰值 RSS MiB | 生产 P99 ms | 拉取 P99 ms | CPU 秒/GiB | 内核秒/GiB | 内核峰值核 |",
+           "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     status = []
-    for stage, title in (("quick", "快速"), ("10m", "10 分钟"), ("long", "24 小时")):
+    histograms = []
+    for stage, title in (("quick", "快速"), ("check", "预检"), ("10m", "10 分钟"), ("long", "24 小时")):
+        if not any((root / f"{stage}-{broker}").exists() for broker in ("simdkafka", "kafka")):
+            continue
         for broker, label in (("simdkafka", "SimdKafka"), ("kafka", "Kafka 4.4.0")):
             rows, finished, failure, started = read_stage(root, stage, broker)
             status.append(f"| {title} | {label} | {stage_status(rows, finished, failure, started)} |")
+            if finished and rows:
+                for field, latency in rows[-1].get("endurance", {}).get("latencies", {}).items():
+                    metric = {"mixed.put_ns": "混合写", "mixed.pull_ns": "混合拉取",
+                              "produce.put_ns": "纯写", "fetch.pull_ns": "纯拉取"}[field]
+                    histograms.append(f"| {title} | {label} | {metric} | {latency['requests']:,} | "
+                                      + " | ".join(f"{latency[key]:.2f}" for key in
+                                                   ("p50_ms", "p95_ms", "p99_ms", "p999_ms", "max_ms")) + " |")
             for phase, workload in (("produce", "纯入队"), ("fetch", "热缓存出队"), ("mixed", "边写边读")):
                 metrics = load_metrics(rows, phase)
                 if metrics:
-                    throughput, cpu, rss, put, fetch = metrics
+                    throughput, cpu, rss, *values = metrics
                     status_label = label if finished else f"{label}（阶段未结束）"
                     out.append(f"| {title} | {workload} | {status_label} | {throughput:,.0f} | {cpu:.3f} | {rss:,.1f} | "
-                               + " | ".join("—" if value is None else f"{value:.3f}" for value in (put, fetch)) + " |")
+                               + " | ".join("—" if value is None else f"{value:.3f}" for value in values) + " |")
+    if histograms:
+        out.extend(("", "各阶段全部请求的往返耗时，单位毫秒，按 10 微秒向上取整。混合拉取含长轮询等待。", "",
+                    "| 阶段 | Broker | 请求 | 次数 | P50 | P95 | P99 | P99.9 | 最大 |",
+                    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |", *histograms))
     out.extend(("", "| 阶段 | Broker | 完成状态 |", "| --- | --- | --- |", *status, ""))
     return "\n".join(out)
 

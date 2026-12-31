@@ -248,7 +248,7 @@ def process_sample(pid, include_breakdown=False):
         return cpu, rss
     resident = {name: int(amount) / 1024 for name, amount, *_ in (line.split() for line in status if
                 line.startswith(("RssAnon:", "RssFile:")))}
-    return cpu, rss, resident.get("RssAnon:", 0), resident.get("RssFile:", 0)
+    return cpu, rss, resident.get("RssAnon:", 0), resident.get("RssFile:", 0), int(fields[12]) / os.sysconf("SC_CLK_TCK")
 
 
 def phase(args, count, worker):

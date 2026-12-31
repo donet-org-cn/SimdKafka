@@ -181,25 +181,33 @@ internal readonly record struct RecordBatch(int Size, int Count, long FirstTimes
 
     private static class CrcLanes
     {
-        private const int LaneBytes = 256;
+        private const int Small = 256, Large = 2048;
         private const uint Polynomial = 0x82f63b78;
-        private static readonly uint[] ShiftTable = CreateShiftTable();
+        private static readonly uint[] ShortShifts = CreateShiftTable(Small);
+        private static readonly uint[] LongShifts = CreateShiftTable(Large);
 
         internal static uint Consume(ref ReadOnlySpan<byte> bytes, uint crc)
         {
-            while (bytes.Length >= 3 * LaneBytes)
+            if (bytes.Length >= 3 * Large) crc = Consume(ref bytes, crc, Large, LongShifts);
+            return Consume(ref bytes, crc, Small, ShortShifts);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint Consume(ref ReadOnlySpan<byte> bytes, uint crc, int laneBytes, uint[] shifts)
+        {
+            while (bytes.Length >= 3 * laneBytes)
             {
                 uint first = crc, second = 0, third = 0;
                 ref byte p = ref MemoryMarshal.GetReference(bytes);
-                for (int i = 0; i < LaneBytes; i += sizeof(ulong))
+                for (int i = 0; i < laneBytes; i += sizeof(ulong))
                 {
                     first = BitOperations.Crc32C(first, Load(ref p, i));
-                    second = BitOperations.Crc32C(second, Load(ref p, i + LaneBytes));
-                    third = BitOperations.Crc32C(third, Load(ref p, i + 2 * LaneBytes));
+                    second = BitOperations.Crc32C(second, Load(ref p, i + laneBytes));
+                    third = BitOperations.Crc32C(third, Load(ref p, i + 2 * laneBytes));
                 }
                 // CRC is linear over GF(2). Advance by the length of the next lane before merging it.
-                crc = Shift(Shift(first) ^ second) ^ third;
-                bytes = bytes[(3 * LaneBytes)..];
+                crc = Shift(shifts, Shift(shifts, first) ^ second) ^ third;
+                bytes = bytes[(3 * laneBytes)..];
             }
             return crc;
         }
@@ -210,16 +218,16 @@ internal readonly record struct RecordBatch(int Size, int Count, long FirstTimes
             return BitConverter.IsLittleEndian ? value : BinaryPrimitives.ReverseEndianness(value);
         }
 
-        private static uint Shift(uint crc) => ShiftTable[crc & 255] ^ ShiftTable[256 + ((crc >> 8) & 255)] ^
-            ShiftTable[512 + ((crc >> 16) & 255)] ^ ShiftTable[768 + (crc >> 24)];
+        private static uint Shift(uint[] shifts, uint crc) => shifts[crc & 255] ^ shifts[256 + ((crc >> 8) & 255)] ^
+            shifts[512 + ((crc >> 16) & 255)] ^ shifts[768 + (crc >> 24)];
 
-        private static uint[] CreateShiftTable()
+        private static uint[] CreateShiftTable(int laneBytes)
         {
             var table = new uint[1024];
             for (int bit = 0; bit < 32; bit++)
             {
                 uint shifted = 1u << bit;
-                for (int i = 0; i < LaneBytes * 8; i++)
+                for (int i = 0; i < laneBytes * 8; i++)
                     shifted = (shifted >> 1) ^ ((shifted & 1) != 0 ? Polynomial : 0);
                 int start = bit / 8 * 256;
                 int width = 1 << (bit % 8);

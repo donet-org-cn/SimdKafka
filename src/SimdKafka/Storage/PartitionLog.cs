@@ -41,16 +41,20 @@ internal sealed class PartitionLog : IDisposable
     private readonly RemoteLogTier? _tier;
     private readonly List<Entry> _index = [];
     private readonly List<long> _timestamps = [];
+    private TaskCompletionSource? _waitingReaders;
     private readonly Dictionary<long, Producer> _producers = [];
     // The writer's sequence cache can be ahead of fsync. Admin readers only see published entries.
     private readonly Dictionary<long, int> _publishedProducers = [];
     internal const int MaxFlushBatches = 64;
     private const int MaxFlushBytes = 16 * 1024 * 1024;
+    private const int SlowCommitMs = 3, RecentCommitMs = 10, JoinWindowMs = 1;
     private readonly FlushScheduler? _scheduler;
     private readonly Queue<PendingAppend> _pending = new();
     private readonly object _pageCacheWriter = new();
     private long _offset, _position, _logStartOffset;
     private bool _scheduled;
+    private int _joinTarget, _lastConcurrency;
+    private long _lastCommit;
     private volatile bool _faulted;
     private const int Retired = int.MinValue;
     private int _uses = 1;
@@ -64,7 +68,7 @@ internal sealed class PartitionLog : IDisposable
         if (tier is null && File.Exists(manifest)) throw new InvalidDataException("Archived log requires --tiered-storage-dir");
         if (tier is not null) _tier = new(tier, remotePartition!, manifest);
         _file = File.OpenHandle(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read,
-            FileOptions.RandomAccess);
+            scheduler?.Cache is null ? FileOptions.RandomAccess : FileOptions.None);
         try
         {
             _tier?.RecoverEviction(_file);
@@ -143,11 +147,12 @@ internal sealed class PartitionLog : IDisposable
                     }
                     DurableFileSystem.Replace(temporary, _logStartPath);
                     Interlocked.Exchange(ref _logStartOffset, offset);
+                    WakeReaders();
                     return (Error.None, offset);
                 }
                 catch (Exception e) when (DurableFileSystem.IsStorageError(e))
                 {
-                    _faulted = true;
+                    MarkFaulted();
                     ReportFault("partition log start write fault", e);
                     return (Error.KafkaStorageError, -1);
                 }
@@ -198,13 +203,14 @@ internal sealed class PartitionLog : IDisposable
                 try
                 {
                     long offset = _offset, position = _position;
-                    var result = WriteBatch(bytes.Span, batch, allocatedProducerId, logAppendTime, ref offset, ref position, out var entry);
+                    var result = WriteBatch(bytes, batch, allocatedProducerId, logAppendTime, ref offset, ref position, out var entry);
                     if (entry.Size != 0)
                     {
                         lock (_index)
                         {
                             if (_faulted) throw new IOException("Partition faulted before publication");
                             Index(entry);
+                            WakeReaders();
                         }
                     }
                     return ValueTask.FromResult(result);
@@ -223,6 +229,7 @@ internal sealed class PartitionLog : IDisposable
             var request = new PendingAppend(bytes, batch, allocatedProducerId, logAppendTime);
             _pending.Enqueue(request);
             queued = true;
+            if (_pending.Count == _joinTarget) Monitor.Pulse(_pending);
             if (!_scheduled)
             {
                 _scheduled = true;
@@ -232,10 +239,19 @@ internal sealed class PartitionLog : IDisposable
         }
     }
 
-    internal void FlushPending(List<PendingAppend> group)
+    internal void FlushPending(List<PendingAppend> group, List<ReadOnlyMemory<byte>> buffers)
     {
         lock (_pending)
         {
+            // A slow sync can split concurrent writers into two alternating groups. Give the
+            // just-acknowledged writers one chance to join, without spinning or delaying idle logs.
+            if (_pending.Count < _lastConcurrency && Environment.TickCount64 - _lastCommit < RecentCommitMs &&
+                !_faulted && _pending.Peek().Data.Length <= MaxFlushBytes / _lastConcurrency)
+            {
+                _joinTarget = _lastConcurrency;
+                Monitor.Wait(_pending, JoinWindowMs);
+                _joinTarget = 0;
+            }
             int bytes = 0;
             while (group.Count < MaxFlushBatches && _pending.TryPeek(out var next) &&
                 bytes + next.Data.Length <= MaxFlushBytes)
@@ -245,7 +261,13 @@ internal sealed class PartitionLog : IDisposable
             }
         }
 
-        FlushGroup(group);
+        long before = _position;
+        long started = Environment.TickCount64;
+        FlushGroup(group, buffers);
+        buffers.Clear();
+        _lastCommit = Environment.TickCount64;
+        long after = _position;
+        int writers = group.Count;
         foreach (var request in group)
         {
             request.SetResult(request.Result);
@@ -253,28 +275,37 @@ internal sealed class PartitionLog : IDisposable
         }
         group.Clear();
 
+        if (after > before && !_faulted && _tier is null)
+            _scheduler!.Cache?.Committed(_file, before, after);
         lock (_pending)
         {
+            _lastConcurrency = _lastCommit - started >= SlowCommitMs
+                ? Math.Min(MaxFlushBatches, writers + _pending.Count) : 0;
             if (_pending.Count != 0) _scheduler!.Schedule(this);
             else _scheduled = false;
         }
     }
 
-    private void FlushGroup(List<PendingAppend> group)
+    private void FlushGroup(List<PendingAppend> group, List<ReadOnlyMemory<byte>> buffers)
     {
         if (!_faulted)
         {
             try
             {
+                // Use pwritev for contiguous batches without copying payloads. LogAppendTime
+                // needs a temporary header rewrite, so keep those groups on the scalar path.
+                var vector = OperatingSystem.IsLinux() && group.Count > 1 && !group.Exists(static q => q.LogAppendTime)
+                    ? buffers : null;
                 long offset = _offset, position = _position;
                 foreach (var request in group)
                 {
-                    request.Result = WriteBatch(request.Data.Span, request.Batch, request.AllocatedProducerId, request.LogAppendTime,
-                        ref offset, ref position, out var entry);
+                    request.Result = WriteBatch(request.Data, request.Batch, request.AllocatedProducerId, request.LogAppendTime,
+                        ref offset, ref position, out var entry, vector);
                     request.Written = entry.Size != 0;
                     if (request.Written) request.Batch = entry.Batch;
                 }
                 if (position == _position) return;
+                if (vector is not null) RandomAccess.Write(_file, vector, _position);
 
                 // Neither offset queries nor Fetch can observe any of these bytes until the flush succeeds.
                 DurableFileSystem.FlushData(_file);
@@ -286,6 +317,7 @@ internal sealed class PartitionLog : IDisposable
                         if (!request.Written) continue;
                         Index(new Entry(request.Result.Offset, _position, request.Data.Length, request.Batch));
                     }
+                    WakeReaders();
                 }
                 return;
             }
@@ -298,9 +330,10 @@ internal sealed class PartitionLog : IDisposable
         foreach (var request in group) request.Result = new(Error.KafkaStorageError, -1);
     }
 
-    private AppendResult WriteBatch(Span<byte> bytes, RecordBatch batch, long allocatedProducerId, bool logAppendTime,
-        ref long offset, ref long position, out Entry entry)
+    private AppendResult WriteBatch(Memory<byte> data, RecordBatch batch, long allocatedProducerId, bool logAppendTime,
+        ref long offset, ref long position, out Entry entry, List<ReadOnlyMemory<byte>>? vector = null)
     {
+        var bytes = data.Span;
         entry = default;
         if (batch.ProducerId >= 0)
         {
@@ -323,8 +356,12 @@ internal sealed class PartitionLog : IDisposable
         entry = new Entry(offset, position, bytes.Length, batch);
         BinaryPrimitives.WriteInt64BigEndian(bytes, offset);
         BinaryPrimitives.WriteInt32BigEndian(bytes[12..], 0);
-        try { RandomAccess.Write(_file, bytes, position); }
-        finally { if (logAppendTime) RecordBatch.RestoreCreateTime(bytes, originalMax, originalCrc); }
+        if (vector is not null) vector.Add(data);
+        else
+        {
+            try { RandomAccess.Write(_file, bytes, position); }
+            finally { if (logAppendTime) RecordBatch.RestoreCreateTime(bytes, originalMax, originalCrc); }
+        }
         offset = entry.EndOffset;
         position += bytes.Length;
         TrackProducer(entry);
@@ -333,7 +370,7 @@ internal sealed class PartitionLog : IDisposable
 
     private void FailWrite(Exception error)
     {
-        _faulted = true;
+        MarkFaulted();
         ReportFault("partition storage fault", error);
         try
         {
@@ -352,6 +389,34 @@ internal sealed class PartitionLog : IDisposable
         catch (Exception logging) when (DurableFileSystem.IsStorageError(logging))
         {
             // A full filesystem can also prevent writing the broker log.
+        }
+    }
+
+    internal Task WaitForChange(long offset, long start)
+    {
+        lock (_index)
+        {
+            // Recheck the snapshot and subscribe under the publication lock so a commit
+            // between Select and this call can never leave a reader asleep.
+            if (_faulted || Volatile.Read(ref _uses) < 0 || _offset != offset || _logStartOffset != start)
+                return Task.CompletedTask;
+            return (_waitingReaders ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        }
+    }
+
+    // Caller holds _index. All readers of this snapshot share one notification.
+    private void WakeReaders()
+    {
+        _waitingReaders?.SetResult();
+        _waitingReaders = null;
+    }
+
+    private void MarkFaulted()
+    {
+        lock (_index)
+        {
+            _faulted = true;
+            WakeReaders();
         }
     }
 
@@ -519,7 +584,7 @@ internal sealed class PartitionLog : IDisposable
         }
         catch (IOException e)
         {
-            lock (_index) _faulted = true;
+            MarkFaulted();
             ReportFault("partition read fault", e);
             throw;
         }
@@ -648,7 +713,11 @@ internal sealed class PartitionLog : IDisposable
 
     internal Task Retire()
     {
-        if (Interlocked.Or(ref _uses, Retired) >= 0) Release();
+        if (Interlocked.Or(ref _uses, Retired) >= 0)
+        {
+            lock (_index) WakeReaders();
+            Release();
+        }
         return _closed.Task;
     }
 

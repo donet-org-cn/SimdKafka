@@ -10,9 +10,17 @@ port=${BENCH_PORT:-39700}
 control_port=${BENCH_CONTROL_PORT:-39710}
 base=${BENCH_ASSETS_DIR:-$(dirname "$directory")}
 image=${BENCH_JRE_IMAGE:-apache/kafka:4.4.0}
+duration_check=${BENCH_CHECK_SECONDS:-120}
 duration_10m=${BENCH_10M_SECONDS:-600}
 duration_long=${BENCH_LONG_SECONDS:-86400}
-stages=(quick:simdkafka quick:kafka 10m:simdkafka 10m:kafka long:simdkafka long:kafka)
+stages=()
+for tier in ${BENCH_TIERS:-quick 10m long}; do
+    case "$tier" in quick|check|10m|long) ;; *) echo "Invalid tier: $tier" >&2; exit 2 ;; esac
+    stages+=("$tier:simdkafka" "$tier:kafka")
+done
+(( ${#stages[@]} > 0 ))
+fetch_passes=${BENCH_FETCH_PASSES:-1}
+separate_every=${BENCH_SEPARATE_EVERY:-0}
 program="$directory/distributed_kafka_bench.py"
 broker_pid=
 container=
@@ -85,13 +93,13 @@ EOF
         local -a docker_args=(--network host --user 0:0 -e "LOG_DIR=$run" -e 'KAFKA_HEAP_OPTS=-Xms1g -Xmx1g'
             -v "$base/official-kafka:/opt/kafka44:ro" -v "$run:$run")
         local id
-        id=$(docker run --rm --network none -v "$base/official-kafka:/opt/kafka44:ro" \
+        id=$(docker run --pull=never --rm --network none -v "$base/official-kafka:/opt/kafka44:ro" \
             --entrypoint /opt/kafka44/bin/kafka-storage.sh "$image" random-uuid)
-        docker run --rm "${docker_args[@]}" --entrypoint /opt/kafka44/bin/kafka-storage.sh "$image" \
+        docker run --pull=never --rm "${docker_args[@]}" --entrypoint /opt/kafka44/bin/kafka-storage.sh "$image" \
             format --standalone -t "$id" -c "$config" >"$run/format.log" 2>&1
-        container="simdkafka-cmp-$identifier"
-        docker run --rm --detach --name "$container" "${docker_args[@]}" \
+        docker run --pull=never --rm --detach --name "simdkafka-cmp-$identifier" "${docker_args[@]}" \
             --entrypoint /opt/kafka44/bin/kafka-server-start.sh "$image" "$config" >"$run/container.id"
+        container=$(cat "$run/container.id")
         broker_pid=$(docker inspect --format '{{.State.Pid}}' "$container")
     fi
     python3 - "$host" "$port" "$broker_pid" <<'PY'
@@ -123,17 +131,20 @@ for index in "${!stages[@]}"; do
     name=SimdKafka
     [[ "$broker" == simdkafka ]] || name=Kafka-4.4.0
     options=(--rounds 3 --mixed)
-    if [[ "$label" == 10m || "$label" == long ]]; then
+    if [[ "$label" != quick ]]; then
         seconds=$duration_10m
+        [[ "$label" != check ]] || seconds=$duration_check
         [[ "$label" != long ]] || seconds=$duration_long
-        options=(--duration-seconds "$seconds" --storage-root "$run/data" --reserve-disk-mib 4096)
+        options=(--duration-seconds "$seconds" --storage-root "$run/data" --reserve-disk-mib 4096
+                 --separate-every "$separate_every")
     fi
     note "starting $directory_name"
     launch "$broker" "$run" "$(basename "$directory")-$index"
     set +e
     python3 "$program" control --host "$host" --port "$port" --control-port "$((control_port + index))" \
         --pid "$broker_pid" --broker "$name" --workers 8 --partitions 4 --batches 128 --records 64 \
-        --message-bytes 1024 --clients "${clients[@]}" "${options[@]}" >"$run/results.jsonl" 2>"$run/error.log"
+        --message-bytes 1024 --clients "${clients[@]}" --fetch-passes "$fetch_passes" \
+        "${options[@]}" >"$run/results.jsonl" 2>"$run/error.log"
     result=$?
     set -e
     if [[ -n "$container" ]]; then docker logs --tail 300 "$container" >"$run/broker.log" 2>&1 || true; fi

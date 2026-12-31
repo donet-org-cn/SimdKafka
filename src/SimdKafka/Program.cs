@@ -12,6 +12,7 @@ try
         Console.WriteLine("Dynamic SCRAM: --sasl-dynamic-scram (requires TLS and ACLs; cluster JSON: dynamicScram=true)");
         Console.WriteLine("OAuth bearer: --sasl-oauth-config FILE (requires TLS)");
         Console.WriteLine("Delegation tokens: --delegation-token-secret-file FILE (requires TLS and a bootstrap SASL mechanism)");
+        Console.WriteLine("Standalone Linux log cache hints: --log-cache-bytes BYTES (0 disables, default 1/32 of available RAM, 64 MiB to 4 GiB)");
         Console.WriteLine("Standalone remote log tier: --tiered-storage-dir DIR [--tier-segment-bytes BYTES] [--local-retention-bytes BYTES] [--local-retention-ms MS]");
         Console.WriteLine("Cluster mode: --cluster-config FILE --node-id ID [--cluster-pfx FILE --cluster-ca FILE [--cluster-password-file FILE]]");
         return 0;
@@ -58,7 +59,8 @@ namespace SimdKafka
         string? ClusterConfig = null, int? BrokerId = null, string? ClusterCertificate = null, string? ClusterCa = null,
         string? ClusterPasswordFile = null, string? ScramUsers = null, string[]? AclSuperUsers = null, bool DynamicScram = false,
         string? TierDirectory = null, int TierSegmentBytes = 16 * 1024 * 1024, long LocalRetentionBytes = 64 * 1024 * 1024,
-        string? OAuthConfig = null, string? DelegationTokenSecretFile = null, long LocalRetentionMs = -1)
+        string? OAuthConfig = null, string? DelegationTokenSecretFile = null, long LocalRetentionMs = -1,
+        long? LogCacheBytes = null)
     {
         internal const int NodeId = 1;
         internal const int MaxFrameBytes = 32 * 1024 * 1024;
@@ -83,6 +85,7 @@ namespace SimdKafka
             int tierSegment = 16 * 1024 * 1024;
             long localRetention = 64 * 1024 * 1024;
             long localRetentionMs = -1;
+            long? logCacheBytes = null;
             int partitions = 1;
             bool auto = true, flush = true, dynamicScram = false;
             var superUsers = new HashSet<string>(StringComparer.Ordinal);
@@ -96,6 +99,7 @@ namespace SimdKafka
                     case "--advertise-host": host = Next(); break;
                     case "--advertise-port": port = int.Parse(Next()); break;
                     case "--data": data = Next(); break;
+                    case "--log-cache-bytes": logCacheBytes = long.Parse(Next()); break;
                     case "--tiered-storage-dir": tierDirectory = Next(); break;
                     case "--tier-segment-bytes": tierSegment = int.Parse(Next()); break;
                     case "--local-retention-bytes": localRetention = long.Parse(Next()); break;
@@ -143,6 +147,9 @@ namespace SimdKafka
                 throw new ArgumentException("ACLs require SASL or mutual TLS on the client listener");
             if (dynamicScram && superUsers.Count == 0)
                 throw new ArgumentException("Dynamic SCRAM requires an ACL superuser");
+            if (logCacheBytes is not null and not 0 && (logCacheBytes is < LogCacheWindow.RangeBytes or > LogCacheWindow.MaxBytes ||
+                !OperatingSystem.IsLinux() || !Environment.Is64BitProcess || !flush || tierDirectory is not null || clusterConfig is not null))
+                throw new ArgumentException("--log-cache-bytes requires a durable local 64-bit Linux broker and 4 MiB to 1 TiB, or 0 to disable");
             data = Path.GetFullPath(data);
             if (tierDirectory is not null)
             {
@@ -159,7 +166,7 @@ namespace SimdKafka
             return new(listen, host, port ?? listen.Port, data, partitions, auto, flush,
                 certificate, passwordFile, clientCa, saslUsers, clusterConfig, brokerId, clusterCertificate, clusterCa, clusterPassword, scramUsers,
                 superUsers.Count == 0 ? null : [..superUsers], dynamicScram, tierDirectory, tierSegment, localRetention, oauthConfig, tokenSecret,
-                localRetentionMs);
+                localRetentionMs, logCacheBytes);
         }
 
         private static bool ContainsPath(string root, string candidate)

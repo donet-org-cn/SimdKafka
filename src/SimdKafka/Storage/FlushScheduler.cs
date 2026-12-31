@@ -6,9 +6,19 @@ internal sealed class FlushScheduler : IDisposable
     private readonly Queue<PartitionLog> _ready = new();
     private bool _stopped;
     private readonly Task[] _workers;
+    // On a saturated device, concurrent syncs can spend hundreds of milliseconds
+    // waiting for the same journal. Limit in-flight work briefly, then probe again.
+    private const int SlowFlushMs = 64;
+    private const int CooldownMs = 160;
+    private int _busy;
+    private long _cooldownUntil;
 
-    internal FlushScheduler()
+    internal LogCacheWindow? Cache { get; }
+
+    internal FlushScheduler(long? cacheBytes = null)
     {
+        if (OperatingSystem.IsLinux() && Environment.Is64BitProcess && cacheBytes != 0)
+            Cache = new LogCacheWindow(cacheBytes ?? LogCacheWindow.DefaultBytes);
         _workers = new Task[Math.Clamp(Environment.ProcessorCount / 2, 1, 8)];
         for (int i = 0; i < _workers.Length; i++)
             _workers[i] = Task.Factory.StartNew(Work, CancellationToken.None,
@@ -28,19 +38,36 @@ internal sealed class FlushScheduler : IDisposable
     private void Work()
     {
         var group = new List<PendingAppend>(PartitionLog.MaxFlushBatches);
+        var buffers = new List<ReadOnlyMemory<byte>>(PartitionLog.MaxFlushBatches);
         while (true)
         {
             PartitionLog log;
             lock (_ready)
             {
-                while (_ready.Count == 0)
+                while (true)
                 {
-                    if (_stopped) return;
-                    Monitor.Wait(_ready);
+                    if (_ready.Count == 0)
+                    {
+                        if (_stopped) return;
+                        Monitor.Wait(_ready);
+                        continue;
+                    }
+                    long delay = _cooldownUntil - Environment.TickCount64;
+                    if (_busy < Math.Max(2, _workers.Length / 2) || delay <= 0 || _stopped) break;
+                    Monitor.Wait(_ready, (int)delay);
                 }
                 log = _ready.Dequeue();
+                _busy++;
             }
-            log.FlushPending(group);
+            long start = Environment.TickCount64;
+            log.FlushPending(group, buffers);
+            lock (_ready)
+            {
+                long now = Environment.TickCount64;
+                if (_busy >= 2 && now - start >= SlowFlushMs) _cooldownUntil = now + CooldownMs;
+                _busy--;
+                if (_ready.Count != 0) Monitor.Pulse(_ready);
+            }
         }
     }
 

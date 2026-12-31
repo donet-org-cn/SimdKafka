@@ -43,7 +43,7 @@ internal sealed class Catalog : IDisposable
         _path = Path.Combine(options.Data, "catalog.json");
         _lease = new FileStream(Path.Combine(options.Data, "broker.lock"), FileMode.OpenOrCreate,
             FileAccess.ReadWrite, FileShare.None);
-        _flushes = options.Flush ? new FlushScheduler() : null;
+        _flushes = options.Flush ? new FlushScheduler(options.TierDirectory is null ? options.LogCacheBytes : 0) : null;
         try
         {
             if (File.Exists(Path.Combine(options.Data, "control", "identity")))

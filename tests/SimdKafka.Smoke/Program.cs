@@ -20,6 +20,9 @@ new Random(29).NextBytes(crcInput);
 for (int size = 0; size <= 2048; size++)
     Check(RecordBatch.Crc32C(crcInput.AsSpan(3, size)) == ReferenceCrc32C(crcInput.AsSpan(3, size)),
         "CRC32C matches the bitwise reference across lane boundaries");
+foreach (int size in new[] { 6143, 6144, 6145, 6911, 6912, 6913, 12287, 12288, 12289, 65536 })
+    Check(RecordBatch.Crc32C(crcInput.AsSpan(5, size)) == ReferenceCrc32C(crcInput.AsSpan(5, size)),
+        "CRC32C matches the bitwise reference across long, short and scalar lane boundaries");
 Check(RecordBatch.Crc32C(crcInput) == ReferenceCrc32C(crcInput), "CRC32C long input matches the bitwise reference");
 ExerciseCompression();
 await CheckFrameBudget();
@@ -81,6 +84,15 @@ long producerId = -1;
 byte[]? latest = null;
 try
 {
+    if (args.Contains("--storage-only"))
+    {
+        Directory.CreateDirectory(dir);
+        await GroupCommitSmoke();
+        await CacheWindowSmoke();
+        await RecoveryWindowSmoke();
+        Console.WriteLine("Grouped append, log cache turnover and recovery passed");
+        return;
+    }
     if (args.Contains("--security-only"))
     {
         await ScramSmoke();
@@ -93,6 +105,7 @@ try
         using var peer = await Connect();
         using var reader = await Connect();
         clusterId = catalog.ClusterId;
+        await CheckPipelinedFrames(peer);
         var versions = new WireReader(await Send(peer, Api.ApiVersions, 4, w =>
         {
             w.UVar(5);
@@ -250,6 +263,8 @@ try
     }
     await StandaloneProtocolSmoke();
     await RecoveryWindowSmoke();
+    await GroupCommitSmoke();
+    await CacheWindowSmoke();
     await TopicLifecycle();
     await TieredLogSmoke();
     await LogAppendTimeSmoke();
@@ -378,6 +393,94 @@ static async Task CheckProducerState(TcpClient peer, long id, int epoch, int seq
     r.Tags(); r.Tags(); r.Tags(); r.End();
 }
 
+async Task GroupCommitSmoke()
+{
+    string path = Path.Combine(dir, "group-commit.log");
+    using var scheduler = new FlushScheduler();
+    using var other = new PartitionLog(Path.Combine(dir, "other.log"), scheduler);
+    var independent = other.WaitForChange(0, 0);
+    const int count = PartitionLog.MaxFlushBatches * 3 + 1;
+    var batches = Enumerable.Range(0, count).Select(i => Batch(1, i, i + 1, BitConverter.GetBytes(i))).ToArray();
+    using (var log = new PartitionLog(path, scheduler))
+    {
+        var first = log.WaitForChange(0, 0);
+        Check(!first.IsCompleted && first == log.WaitForChange(0, 0), "readers share a partition snapshot");
+        var queued = new List<Task<AppendResult>>();
+        for (int i = 0; i < count; i++)
+        {
+            queued.Add(log.AppendAsync(batches[i], 1).AsTask());
+            queued.Add(log.AppendAsync(Batch(1, i, i + 1, BitConverter.GetBytes(i)), 1).AsTask());
+            queued.Add(log.AppendAsync(Batch(1, i + 2, i + 1, "gap"u8), 1).AsTask());
+        }
+        var results = await Task.WhenAll(queued).WaitAsync(TimeSpan.FromSeconds(10));
+        for (int i = 0; i < count; i++)
+            Check(results[i * 3] == new AppendResult(Error.None, i) && results[i * 3 + 1] == results[i * 3] &&
+                results[i * 3 + 2].Error == Error.OutOfOrderSequence, "grouped retries and gaps consume no offsets");
+        Check(first.IsCompletedSuccessfully && !independent.IsCompleted &&
+            log.WaitForChange(0, 0).IsCompletedSuccessfully, "publication wakes only matching readers, including late subscribers");
+        var start = log.WaitForChange(count, 0);
+        Check(!start.IsCompleted && log.AdvanceLogStart(1) == (Error.None, 1L) && start.IsCompletedSuccessfully,
+            "log start advances wake readers");
+        var retired = log.WaitForChange(count, 1);
+        await log.Retire();
+        Check(retired.IsCompletedSuccessfully && log.WaitForChange(count, 1).IsCompletedSuccessfully,
+            "retired partitions cannot strand a reader");
+    }
+    using var recovered = new PartitionLog(path, scheduler);
+    var encoded = new byte[batches.Sum(b => b.Length)];
+    Check(recovered.Select(1, encoded.Length, true).HighWatermark == count &&
+        recovered.ReadVerified(encoded, 0, 0, count) && encoded.SequenceEqual(batches.SelectMany(b => b)) &&
+        recovered.DescribeProducers().Producers is [{ LastSequence: count - 1 }],
+        "grouped original payloads, offsets and producer state survive restart");
+    Check((await other.AppendAsync(Batch(-1, -1, 1, "single"u8), 0)).Offset == 0 && independent.IsCompletedSuccessfully,
+        "a lone writer commits and wakes its reader");
+}
+
+async Task CacheWindowSmoke()
+{
+    Check(BrokerOptions.Parse(["--log-cache-bytes", "0"]).LogCacheBytes == 0, "log cache hints disabled");
+    foreach (string size in new[] { "-1", "1", (LogCacheWindow.MaxBytes + 1).ToString() })
+    {
+        try
+        {
+            BrokerOptions.Parse(["--log-cache-bytes", size]);
+            throw new InvalidOperationException("invalid cache size accepted");
+        }
+        catch (ArgumentException) { }
+    }
+    if (!OperatingSystem.IsLinux() || !Environment.Is64BitProcess) return;
+    long? budget = BrokerOptions.Parse(["--log-cache-bytes", LogCacheWindow.RangeBytes.ToString()]).LogCacheBytes;
+    using var scheduler = new FlushScheduler(budget);
+    using (var retired = new PartitionLog(Path.Combine(dir, "retired-cache.log"), scheduler))
+        Check((await retired.AppendAsync(Batch(-1, -1, 1, new byte[LogCacheWindow.RangeBytes]), 0)).Offset == 0,
+            "cache can retire a log before the next range");
+    string path = Path.Combine(dir, "cache.log");
+    var data = new byte[LogCacheWindow.RangeBytes - 123];
+    new Random(12).NextBytes(data);
+    var batches = Enumerable.Range(0, 4).Select(i => Batch(-1, -1, i + 1, data)).ToArray();
+    using (var log = new PartitionLog(path, scheduler))
+    {
+        for (int i = 0; i < batches.Length; i++)
+            Check((await log.AppendAsync(batches[i], 0)).Offset == i, "cache turnover preserves order");
+        Verify(log);
+    }
+    using var recovered = new PartitionLog(path, scheduler);
+    Verify(recovered);
+
+    void Verify(PartitionLog log)
+    {
+        byte[] buffer = new byte[batches[0].Length];
+        long position = 0;
+        for (int i = 0; i < batches.Length; i++)
+        {
+            Check(log.ReadVerified(buffer, position, i, batches.Length) && buffer.AsSpan().SequenceEqual(batches[i]),
+                "evicted and hot bytes match before and after restart");
+            position += buffer.Length;
+        }
+        Check(position == log.EncodedLogBytes && position == new FileInfo(path).Length, "cache hint preserves length");
+    }
+}
+
 async Task RecoveryWindowSmoke()
 {
     string path = Path.Combine(dir, "window.log");
@@ -492,6 +595,38 @@ static void CheckShareExpiry()
         is [{ First: 0, Last: 0, Count: 2 }], "expired share lock is redelivered with the same offset");
     Check(Apply(claim with { Action = ShareAction.Acknowledge, Now = ShareGroups.LockMs + 4, Acks = [new(0, 0, [1])] }).Error ==
         Error.InvalidRecordState, "a stale share owner cannot acknowledge a reallocated record");
+}
+
+static async Task CheckPipelinedFrames(TcpClient peer)
+{
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var stream = peer.GetStream();
+    using var frames = new WireWriter(65536);
+    const int total = 80;
+    for (int i = 0; i < total; i++)
+    {
+        int start = frames.Length;
+        frames.I32(0); frames.I16((short)Api.ApiVersions); frames.I16(0); frames.I32(i);
+        // First requests end at bytes 253, 510 and 767. Include both an exact
+        // pool boundary and a large client ID which forces the receive buffer to grow.
+        int length = i switch { 0 => 239, 1 or 2 => 243, 4 => 4086, 6 => 9000, _ => i % 17 };
+        frames.String(new string('x', length));
+        frames.PatchI32(start, frames.Length - start - 4);
+    }
+    await stream.WriteAsync(frames.Memory[..2], stop.Token);
+    await stream.WriteAsync(frames.Memory[2..256], stop.Token);
+    await stream.WriteAsync(frames.Memory[256..], stop.Token);
+    byte[] header = new byte[8];
+    for (int i = 0; i < total; i++)
+    {
+        await stream.ReadExactlyAsync(header, stop.Token);
+        int size = BinaryPrimitives.ReadInt32BigEndian(header);
+        Check(size is > 6 and < 65536 && BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(4)) == i,
+            "pipelined responses keep their correlation IDs");
+        byte[] body = new byte[size - 4];
+        await stream.ReadExactlyAsync(body, stop.Token);
+        Check(BinaryPrimitives.ReadInt16BigEndian(body) == 0, "pipelined ApiVersions");
+    }
 }
 
 static async Task CheckFrameBudget()

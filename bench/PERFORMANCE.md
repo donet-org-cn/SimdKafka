@@ -2,6 +2,10 @@
 
 简体中文 · [English](#english)
 
+查看 v1.1.1 的[跨主机对照](results/v1.1.1-remote.md)与[内核态 CPU、纯写 P99 和出队诊断](results/v1.1.1-analysis.md)。
+
+[发布后跨主机复测与优化报告](results/remote-after-v1.1.0.md)比较了 v1.0.0、v1.1.0、优化 A 与 Apache Kafka 4.4.0，包含持续读取、送达延迟、单位 CPU 成本及并发写失败验证。下方保留发布时的历史数据。
+
 ## v1.1.0
 
 ### 同机新旧版本对比
@@ -90,6 +94,10 @@ SimdKafka Release DLL SHA-256 为 `c3feb4b3f65b53df3ffe4dc8ec08f6f5087f274f932ed
 结论适用于这个单副本、明文 TCP、未压缩和持久化配置下的负载。测试脚本见[原生协议负载生成器](distributed_kafka_bench.py)和[对比编排](compare_broker_runs.sh)。
 
 ## English
+
+For v1.1.1 see the [cross-host comparison](results/v1.1.1-remote.md#english) and [kernel CPU, durable write latency and Fetch analysis](results/v1.1.1-analysis.md#english).
+
+The [post-release three-host study](results/remote-after-v1.1.0.md#english) includes a matched comparison with v1.1.0 and Apache Kafka 4.4.0, CPU cost per GiB, delivery latency and concurrent write failures. The release results below are historical.
 
 ### SimdKafka v1.1.0 versus v1.0.0
 

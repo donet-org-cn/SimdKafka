@@ -220,23 +220,24 @@ internal sealed partial class Router
         {
             long remaining = deadline - Environment.TickCount64;
             bool wait = head.Valid && remaining > 0 && head.MinBytes > 0;
-            Task? changed = wait ? _changes.Capture() : null;
+            Task? changed;
             if (sessionId != 0)
             {
+                changed = wait ? _changes.Capture() : null;
                 if (FetchFromSession(w, request, topics, sessionId, head.SessionEpoch > 0, head.MaxBytes,
                     wait ? head.MinBytes : 0)) break;
             }
             else
             {
-                // Keep full requests allocation-free. For a large minimum, probe the index before disk I/O.
-                bool probe = wait && head.MinBytes > 1;
-                var (bytes, error) = Fetch(data.Span, w, request, head.MaxBytes, head.Valid, probe);
+                // Probe the index before disk I/O when a long poll requires more than one byte.
+                int minimum = wait ? head.MinBytes : 0;
+                var (bytes, error) = Fetch(data.Span, w, request, head.MaxBytes, head.Valid, minimum, out changed);
                 if (!wait || error || bytes >= head.MinBytes)
                 {
-                    if (probe)
+                    if (minimum > 1)
                     {
                         w.Truncate(start);
-                        Fetch(data.Span, w, request, head.MaxBytes, head.Valid);
+                        Fetch(data.Span, w, request, head.MaxBytes, head.Valid, 0, out _);
                     }
                     break;
                 }
@@ -267,8 +268,10 @@ internal sealed partial class Router
             Math.Clamp(max, 0, BrokerOptions.MaxFetchBytes), body.Length - r.Remaining, valid, session, epoch, isolation == 1);
     }
 
-    private (int Bytes, bool Error) Fetch(ReadOnlySpan<byte> body, WireWriter w, Request request, int max, bool valid, bool probe = false)
+    private (int Bytes, bool Error) Fetch(ReadOnlySpan<byte> body, WireWriter w, Request request, int max, bool valid,
+        int minimum, out Task? changed)
     {
+        bool probe = minimum > 1;
         short v = request.Version;
         var r = new WireReader(body);
         bool compact = v >= 12;
@@ -280,6 +283,7 @@ internal sealed partial class Router
             w.I32(0);
         }
         int count = r.ArrayLength(compact);
+        changed = minimum > 0 && count != 1 ? _changes.Capture() : null;
         w.ArrayLength(count, compact);
         int total = 0;
         bool errors = !valid;
@@ -302,6 +306,7 @@ internal sealed partial class Router
                 allowed = request.Access is null || request.AllowsTopic(topic?.Name ?? Encoding.UTF8.GetString(name), AclOperation.Read);
             }
             int partitions = r.ArrayLength(compact);
+            if (minimum > 0 && count == 1 && partitions != 1) changed = _changes.Capture();
             w.ArrayLength(partitions, compact);
             for (int p = 0; p < partitions; p++)
             {
@@ -314,7 +319,12 @@ internal sealed partial class Router
                 r.EndStruct(compact);
                 var plan = SelectFetch(topic, allowed, byId, new(index, epoch, offset, partitionMax), max, total, valid);
                 var state = probe ? plan.State : WriteFetch(w, v, plan);
-                if (state.Error == Error.None) total += plan.Size;
+                if (state.Error == Error.None)
+                {
+                    total += plan.Size;
+                    if (total < minimum && count == 1 && partitions == 1)
+                        changed = plan.Log!.WaitForChange(state.HighWatermark, state.LogStartOffset);
+                }
                 else errors = true;
             }
             r.EndStruct(compact);

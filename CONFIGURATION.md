@@ -11,6 +11,7 @@ SimdKafka 通过原生 Kafka TCP 接收请求。未设置 TLS 的实例默认为
 | `--listen IP:PORT` | `127.0.0.1:9092`。监听所有网卡时必须指定客户端可达的公布地址 |
 | `--advertise-host HOST`、`--advertise-port PORT` | 默认使用绑定的 IP 和端口。原生客户端通过 Metadata 和 FindCoordinator 获得这些地址 |
 | `--data DIR` | `data`。每个实例使用自己的目录，存储锁阻止两个进程共享目录 |
+| `--log-cache-bytes BYTES` | 64 位 Linux 单节点同步落盘模式向内核提示可回收的旧页。默认取 .NET 可用内存的 1/32，限制在 64 MiB 到 4 GiB。可设置 4 MiB 到 1 TiB，按 4 MiB 向上取整，`0` 关闭。不用于分层存储、集群和关闭刷盘的实例 |
 | `--tiered-storage-dir DIR` | 单节点分层后端。指定已挂载的文件系统目录，与数据目录分开 |
 | `--tier-segment-bytes BYTES`、`--local-retention-bytes BYTES` | 单节点分层主题的默认归档块下限和本地尾部字节数。默认 16 MiB 和 64 MiB |
 | `--local-retention-ms MS` | 单节点分层主题的默认本地时间阈值。默认 `-1`，关闭按时间归档 |
@@ -28,6 +29,12 @@ SimdKafka 通过原生 Kafka TCP 接收请求。未设置 TLS 的实例默认为
 | `--cluster-pfx FILE`、`--cluster-ca FILE`、`--cluster-password-file FILE` | 独立的集群内部双向 TLS。内网和公网证书可使用不同的 CA |
 
 PLAIN 文件包含明文密码。SCRAM 文件以用户名为一级键、机制为二级键，每个条目包含 `iterations`、`salt`、`storedKey`、`serverKey`。后三个字段采用 Base64，存放 SCRAM 验证材料。应仅向服务运行账户授予这些文件、证书私钥和密码文件的读取权限。PLAIN 与 SCRAM 文件凭据在启动时加载。 [SCRAM 规范](https://www.rfc-editor.org/rfc/rfc5802)
+
+### Linux 本地日志的缓存窗口
+
+同步写入完成后，Broker 按照所有分区完成写入的先后顺序记录完整的 4 MiB 区间。较老的区间离开窗口时，通过 `posix_fadvise` 提示内核可以丢弃干净的文件缓存页。文件、索引和 offset 保持不变。分区中不满 4 MiB 的尾部、重启前的历史区间、消费重新读入的区间不在这个队列内，实际页缓存大小仍由内核决定。进程 RSS 与文件缓存需要分开看。
+
+长时间顺序生产且消费紧跟写入时，默认窗口能减少缓存增长带来的内存压力。频繁回放旧数据时，较小的窗口可能增加物理读取。可按常用回放范围调大，例如 `--log-cache-bytes 1073741824` 保留约 1 GiB 的新写入区间。传 `0` 交由操作系统管理。Docker 对应 `SIMDKAFKA_LOG_CACHE_BYTES`。
 
 ## 启用认证和 ACL
 

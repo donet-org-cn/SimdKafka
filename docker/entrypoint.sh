@@ -81,6 +81,8 @@ append_option() {
     fi
 }
 
+append_option --log-cache-bytes "${SIMDKAFKA_LOG_CACHE_BYTES-}"
+
 # Relative Kafka-style certificate filenames are mounted under /etc/kafka/secrets.
 key_file=${SIMDKAFKA_TLS_PFX-}
 if [[ -z $key_file && -n ${KAFKA_SSL_KEYSTORE_FILENAME-} ]]; then

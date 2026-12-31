@@ -11,6 +11,7 @@ import signal
 import socket
 import struct
 import subprocess
+import threading
 import time
 import uuid
 
@@ -288,6 +289,53 @@ def write_failure(args):
     print(json.dumps({"simulated_write_failure": "passed", "preserved_acknowledged_batches": len(accepted)}), flush=True)
 
 
+def concurrent_write_failure(args):
+    # Leave room for several batches but not the entire burst. Linux may complete
+    # a prefix of a pwritev before returning EFBIG on the remaining bytes.
+    root = args.directory / "concurrent-write-limit"
+    process = start(args, root, byte_limit=100_000)
+    writers = 16
+    barrier = threading.Barrier(writers, timeout=15)
+    payloads = [batch(RECORDS, 1024, struct.pack("!i", i).ljust(1024, b"C")) for i in range(writers + 1)]
+
+    def writer(body):
+        peer = Peer(args.port)
+        try:
+            barrier.wait()
+            return produce(peer, 0, body), digest(body)
+        finally:
+            peer.close()
+
+    try:
+        admin = Peer(args.port)
+        try:
+            create_topic(admin, TOPIC, 1)
+            wait_for_leaders(admin, TOPIC, 1)
+            if produce(admin, 0, payloads[0]) != (0, 0):
+                raise RuntimeError("Could not seed the log before the write fault")
+            accepted = [(0, 0, digest(payloads[0]))]
+            with ThreadPoolExecutor(max_workers=writers) as pool:
+                for (error, offset), checksum in pool.map(writer, payloads[1:]):
+                    if not error:
+                        accepted.append((0, offset, checksum))
+                    elif (error, offset) != (56, -1):
+                        raise RuntimeError(f"Unexpected grouped write result {error}/{offset}")
+            if len(accepted) > writers or produce(admin, 0, payloads[0]) != (56, -1):
+                raise RuntimeError("A partial write failed to fence the partition")
+        finally:
+            admin.close()
+    finally:
+        stop(process)
+    process = start(args, root)
+    try:
+        if checked_read(args, 1) != sorted(accepted):
+            raise RuntimeError("Concurrent write failure exposed a partial group or lost acknowledged data")
+    finally:
+        stop(process)
+    print(json.dumps({"concurrent_write_failure": "passed", "writers": writers,
+                      "preserved_acknowledged_batches": len(accepted)}), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -299,6 +347,7 @@ def main():
     for i in range(args.rounds):
         crash_round(args, i + 1)
     write_failure(args)
+    concurrent_write_failure(args)
 
 
 if __name__ == "__main__":
