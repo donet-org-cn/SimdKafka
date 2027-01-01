@@ -12,7 +12,7 @@ It is intended for teams that want a .NET messaging deployment while retaining K
 
 ### Run and test with Docker
 
-Docker selects the matching image for `linux/amd64` or `linux/arm64`. Use Docker Hub’s `latest` for a quick try. For **v1.1.0**, [download the offline image](https://github.com/donet-org-cn/SimdKafka/releases/tag/v1.1.0) for your architecture and [load it with Docker](DOCKER.md#english). [Docker Hub images](https://hub.docker.com/r/dotnetorgcn/simdkafka/tags)
+Docker selects the matching image for `linux/amd64` or `linux/arm64`. Use Docker Hub’s `latest` for a quick try. For **v1.1.1**, [download the offline image](https://github.com/donet-org-cn/SimdKafka/releases/tag/v1.1.1) for your architecture and [load it with Docker](DOCKER.md#english). [Docker Hub images](https://hub.docker.com/r/dotnetorgcn/simdkafka/tags)
 
 ```bash
 docker run -d --pull always --name simdkafka \
@@ -93,6 +93,8 @@ Single-node mode advertises 37 API keys by default. Cluster mode advertises 55, 
 ```sh
 dotnet run --project tests/SimdKafka.Smoke -c Release --no-build
 ```
+
+**v1.1.1 on three Linux VMs** verified 1.48 billion new records and 7.01 billion reads including rescans over approximately 21 hours and 23 minutes. With one durable replica, the broker handled 21,158 writes/s, 881,969 hot reads/s and 21,191 records/s in mixed traffic. The median per-round write P99 was 249 ms. Two write-only rounds exceeded one second. [Endurance results and short Kafka 4.4.0 comparison](bench/results/v1.1.1-soak.md#english) · [Kernel CPU and latency analysis](bench/results/v1.1.1-analysis.md#english)
 
 The [v1.1.0 release benchmarks](bench/PERFORMANCE.md#v110) cover multi-partition produce, verified reads, idle polling, recovery, and concurrent remote clients.
 

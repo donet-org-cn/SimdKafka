@@ -2,16 +2,16 @@
 
 简体中文 · [English](#english)
 
-镜像封装 SimdKafka v1.1.0 的已发布程序和 Microsoft .NET 10 Runtime。默认使用非 root 用户，监听容器内 TCP 9092，数据写入 `/var/lib/kafka/data`。对外地址默认是 `localhost:9092`。 [v1.1.0 发行页](https://github.com/donet-org-cn/SimdKafka/releases/tag/v1.1.0)
+镜像封装 SimdKafka v1.1.1 的已发布程序和 Microsoft .NET 10 Runtime。默认使用非 root 用户，监听容器内 TCP 9092，数据写入 `/var/lib/kafka/data`。对外地址默认是 `localhost:9092`。 [v1.1.1 发行页](https://github.com/donet-org-cn/SimdKafka/releases/tag/v1.1.1)
 
-## 从 GitHub Release 安装 v1.1.0
+## 从 GitHub Release 安装 v1.1.1
 
 按 Docker 主机架构下载一个镜像包，`x86_64` 选 `amd64`，`aarch64` 选 `arm64`。下面以 Linux amd64 为例。程序便携包和 Docker 离线镜像有各自的校验文件。
 
 ```bash
 arch=amd64
-base=https://github.com/donet-org-cn/SimdKafka/releases/download/v1.1.0
-file="SimdKafka-1.1.0-docker-linux-$arch.tar.gz"
+base=https://github.com/donet-org-cn/SimdKafka/releases/download/v1.1.1
+file="SimdKafka-1.1.1-docker-linux-$arch.tar.gz"
 curl -fLO "$base/$file"
 curl -fLO "$base/SHA256SUMS-docker.txt"
 grep -F "  $file" SHA256SUMS-docker.txt | sha256sum -c - &&
@@ -19,7 +19,7 @@ grep -F "  $file" SHA256SUMS-docker.txt | sha256sum -c - &&
   docker run -d --pull never --name simdkafka -p 127.0.0.1:9092:9092 \
     -v simdkafka-data:/var/lib/kafka/data \
     -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:9092 \
-    dotnetorgcn/simdkafka:1.1.0 --no-auto-create
+    dotnetorgcn/simdkafka:1.1.1 --no-auto-create
 ```
 
 ## 从 Docker Hub 启动
@@ -50,11 +50,11 @@ kafka-console-consumer.sh --bootstrap-server 127.0.0.1:9092 --topic orders --fro
 单独运行时也可使用 `docker run`。下方例子把宿主机 29092 映射到容器 9092，并通过 Metadata 把宿主机端口返回给客户端。
 
 ```sh
-docker build -t simdkafka:1.1.0 .
+docker build -t simdkafka:1.1.1 .
 docker run -d --name simdkafka -p 127.0.0.1:29092:9092 \
   -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:29092 \
   -v simdkafka-data:/var/lib/kafka/data \
-  simdkafka:1.1.0 --no-auto-create
+  simdkafka:1.1.1 --no-auto-create
 ```
 
 Docker 网络里的客户端应使用可解析的容器网络名称和容器端口作为公布地址。宿主机外的客户端需要使用可访问的宿主机 IP 或 DNS 名称和映射端口。使用 bind mount 时，让容器用户 `1654` 有权写入数据目录。公开部署的 TLS、SASL 和 ACL 配置见 [配置与安全](CONFIGURATION.md)。
@@ -65,7 +65,7 @@ Docker 网络里的客户端应使用可解析的容器网络名称和容器端�
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t your-user/simdkafka:1.1.0 --push .
+  -t your-user/simdkafka:1.1.1 --push .
 ```
 
 可用 `docker buildx imagetools inspect dotnetorgcn/simdkafka:latest` 查看公开镜像的架构清单。 [Docker 多架构构建文档](https://docs.docker.com/build/building/multi-platform/)
@@ -76,7 +76,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 - 发布正式 GitHub Release 后，镜像流水线从附件读取 `SimdKafka-<版本>-portable.tar.gz` 和 `SHA256SUMS.txt`。它先校验 SHA-256，再分别在原生 amd64 和 ARM64 Runner 上构建并验证建 Topic、消息收发和重建容器后的数据恢复。
 - 两种架构都通过后，流水线将两份镜像和校验清单附到 GitHub Release。仓库设置了 `DOCKERHUB_TOKEN` 时，再将同一批已验证的镜像推送到 Docker Hub，并生成多架构标签。已发布的多架构版本会保留原镜像摘要。`latest` 跟随 GitHub 标为 Latest 的正式发行版。
 
-也可以在 Actions 手动运行 **Publish Docker image**，输入已发布的版本标签，例如 `v1.1.0`。默认只构建和测试。从默认分支运行并启用 `publish` 才会推送。Docker Hub 登录使用仓库 Actions Secret `DOCKERHUB_TOKEN`。 [构建与测试](https://github.com/donet-org-cn/SimdKafka/actions/workflows/ci.yml) · [镜像发布](https://github.com/donet-org-cn/SimdKafka/actions/workflows/docker-release.yml)
+也可以在 Actions 手动运行 **Publish Docker image**，输入已发布的版本标签，例如 `v1.1.1`。默认只构建和测试。从默认分支运行并启用 `publish` 才会推送。Docker Hub 登录使用仓库 Actions Secret `DOCKERHUB_TOKEN`。 [构建与测试](https://github.com/donet-org-cn/SimdKafka/actions/workflows/ci.yml) · [镜像发布](https://github.com/donet-org-cn/SimdKafka/actions/workflows/docker-release.yml)
 
 ## 与 Apache Kafka 镜像参数对照
 
@@ -100,11 +100,11 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 ## English
 
-For v1.1.0 download the `SimdKafka-1.1.0-docker-linux-<arch>.tar.gz` image for amd64 or arm64 from the [release page](https://github.com/donet-org-cn/SimdKafka/releases/tag/v1.1.0). Verify it against `SHA256SUMS-docker.txt`, then use `docker load -i <file>` and run `dotnetorgcn/simdkafka:1.1.0` with `--pull never`. The commands above show the complete example.
+For v1.1.1 download the `SimdKafka-1.1.1-docker-linux-<arch>.tar.gz` image for amd64 or arm64 from the [release page](https://github.com/donet-org-cn/SimdKafka/releases/tag/v1.1.1). Verify it against `SHA256SUMS-docker.txt`, then use `docker load -i <file>` and run `dotnetorgcn/simdkafka:1.1.1` with `--pull never`. The commands above show the complete example.
 
 The Docker Hub `latest` tag may lag behind GitHub Releases. Run Compose with `SIMDKAFKA_IMAGE=dotnetorgcn/simdkafka:latest docker compose up -d --no-build --pull always`. The single-node example publishes Kafka TCP on `127.0.0.1:9092`, disables topic auto-creation and persists data in a named volume. To build locally from this repository, run `docker compose up -d --build`. [Docker Hub image](https://hub.docker.com/r/dotnetorgcn/simdkafka)
 
-The image runs the verified SimdKafka 1.1.0 release on .NET 10 as a non-root user. It accepts one Kafka listener, honors the Kafka-style listener, advertised address, log directory, partition count and auto-creation settings in the table above, and keeps the regular SimdKafka CLI options. Set the advertised address to a host and port that clients can reach, and mount `/var/lib/kafka/data` for persistence.
+The image runs the verified SimdKafka 1.1.1 release on .NET 10 as a non-root user. It accepts one Kafka listener, honors the Kafka-style listener, advertised address, log directory, partition count and auto-creation settings in the table above, and keeps the regular SimdKafka CLI options. Set the advertised address to a host and port that clients can reach, and mount `/var/lib/kafka/data` for persistence.
 
 Clusters use a mounted SimdKafka JSON file and `KAFKA_NODE_ID` for each member. Use the native SimdKafka TLS and SASL settings or PKCS#12 file aliases in the table. See [configuration and security](CONFIGURATION.md) and the [Kafka compatibility matrix](KAFKA_COMPATIBILITY.en.md) for supported features.
 

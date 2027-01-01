@@ -8,7 +8,7 @@ on:
       release_tag:
         description: Published GitHub release tag
         type: string
-        default: v1.1.0
+        default: v1.1.1
         required: true
       publish:
         description: Push the tested image to Docker Hub

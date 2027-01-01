@@ -12,7 +12,7 @@ SimdKafka 是用 **C# 和 .NET 10** 实现的独立消息 Broker，直接在 TCP
 
 ### Docker 快速部署与测试
 
-Docker 会为 `linux/amd64` 或 `linux/arm64` 自动选择镜像。快速体验可用 Docker Hub 的 `latest`。固定到 **v1.1.0** 可从[发行页](https://github.com/donet-org-cn/SimdKafka/releases/tag/v1.1.0)下载对应架构的离线镜像，按[部署说明](DOCKER.md)导入。 [Docker Hub 镜像](https://hub.docker.com/r/dotnetorgcn/simdkafka/tags)
+Docker 会为 `linux/amd64` 或 `linux/arm64` 自动选择镜像。快速体验可用 Docker Hub 的 `latest`。固定到 **v1.1.1** 可从[发行页](https://github.com/donet-org-cn/SimdKafka/releases/tag/v1.1.1)下载对应架构的离线镜像，按[部署说明](DOCKER.md)导入。 [Docker Hub 镜像](https://hub.docker.com/r/dotnetorgcn/simdkafka/tags)
 
 ```bash
 docker run -d --pull always --name simdkafka \
@@ -93,6 +93,8 @@ kafka-console-consumer.sh --bootstrap-server 127.0.0.1:9092 --topic orders --fro
 ```sh
 dotnet run --project tests/SimdKafka.Smoke -c Release --no-build
 ```
+
+**v1.1.1 的 Linux 三机压测**持续约 21 小时 23 分钟，核对 14.76 亿条新消息，含重复读取共检查 70.11 亿条记录。单副本同步落盘时，纯写 21,158 条/秒，热缓存出队 881,969 条/秒，边写边读 21,191 条/秒。纯写各轮 P99 的中位数为 249 ms，另有两轮超过一秒。[长测与 Kafka 4.4.0 短测对照](bench/results/v1.1.1-soak.md) · [内核态 CPU、写入 P99 和出队分析](bench/results/v1.1.1-analysis.md)
 
 [v1.1.0 新旧版本实测](bench/PERFORMANCE.md#v110)覆盖多分区写入、校验读取、空闲拉取、重启恢复和双机并发。
 
